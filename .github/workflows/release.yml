@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag to build (for example v1.8.5)'
+        description: 'Release tag to build'
         required: true
-        default: 'v1.8.5'
+        default: 'v1.8.38'
         type: string
 
 env:
@@ -129,6 +129,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: GOWAY ${{ env.RELEASE_TAG }}
+          body: '[更新日志](${{ github.server_url }}/${{ github.repository }}/blob/${{ env.RELEASE_TAG }}/CHANGELOG.md)'
           generate_release_notes: true
           files: |
             artifacts/goway-windows-amd64.exe/goway-windows-amd64.exe

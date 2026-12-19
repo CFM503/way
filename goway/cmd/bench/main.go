@@ -9,10 +9,11 @@
 //
 // Usage:
 //
-//	go run ./cmd/bench -arms "old.exe,new.exe" -samples 10
+//	go run ./cmd/bench -arms "./old.exe,./new.exe" -samples 10 -extra-server=-no-server-block-local
+//	go run ./cmd/bench -arms "./old.exe,./new.exe" -fixed-client ./old.exe -extra-server=-no-server-block-local
 //
-// Output: CSV per row + a printed summary table. Numbers are meant to be
-// pasted into AI_HANDOFF.md under the forward-only optimization rule.
+// The historical up_mbps and down_mbps columns measure decimal MB/s.
+// CPU and memory include both processes even when one peer is fixed.
 package main
 
 import (
@@ -51,21 +52,23 @@ type row struct {
 
 func main() {
 	var (
-		armsCSV = flag.String("arms", "", "comma-separated binary paths; first = baseline, second = candidate")
-		samples = flag.Int("samples", 10, "samples per arm (interleaved, order flipped every sample)")
-		concCSV = flag.String("concurrency", "1,8,32", "comma-separated stream concurrency levels")
-		warmup  = flag.Duration("warmup", 1500*time.Millisecond, "warmup before the measure window")
-		measure = flag.Duration("measure", 6*time.Second, "measure window")
-		out     = flag.String("out", "bench_out.csv", "CSV output path")
-		mux     = flag.Bool("mux", true, "client -mux value")
-		muxSess = flag.Int("mux-sessions", 4, "client -mux-sessions value")
-		extra   = flag.String("extra", "", "extra args appended to both server and client")
-		extraS  = flag.String("extra-server", "", "extra args appended to the server only (e.g. -cpuprofile,f.pprof)")
-		extraC  = flag.String("extra-client", "", "extra args appended to the client only")
-		upTempl = flag.String("upstream-template", "ws://127.0.0.1:%d", "client -up value; %d is the per-run server port (e.g. quic://127.0.0.1:%d)")
-		timeout = flag.Duration("subrun-timeout", 90*time.Second, "hard timeout per sub-run")
-		verbose = flag.Bool("v", false, "keep subprocess output (redirected to bench_<arm>_<n>.log)")
-		hsTO    = flag.Duration("hs-timeout", 5*time.Second, "SOCKS connect timeout for streams after the first")
+		armsCSV     = flag.String("arms", "", "comma-separated binary paths; first = baseline, second = candidate")
+		fixedClient = flag.String("fixed-client", "", "use this client for every server arm")
+		fixedServer = flag.String("fixed-server", "", "use this server for every client arm")
+		samples     = flag.Int("samples", 10, "samples per arm (interleaved, order flipped every sample)")
+		concCSV     = flag.String("concurrency", "1,8,32", "comma-separated stream concurrency levels")
+		warmup      = flag.Duration("warmup", 1500*time.Millisecond, "warmup before the measure window")
+		measure     = flag.Duration("measure", 6*time.Second, "measure window")
+		out         = flag.String("out", "bench_out.csv", "CSV output path")
+		mux         = flag.Bool("mux", true, "client -mux value")
+		muxSess     = flag.Int("mux-sessions", 4, "client -mux-sessions value")
+		extra       = flag.String("extra", "", "extra args appended to both server and client")
+		extraS      = flag.String("extra-server", "", "extra args appended to the server only (e.g. -cpuprofile,f.pprof)")
+		extraC      = flag.String("extra-client", "", "extra args appended to the client only")
+		upTempl     = flag.String("upstream-template", "ws://127.0.0.1:%d", "client -up value; %d is the per-run server port (e.g. quic://127.0.0.1:%d)")
+		timeout     = flag.Duration("subrun-timeout", 90*time.Second, "hard timeout per sub-run")
+		verbose     = flag.Bool("v", false, "keep subprocess output (redirected to bench_<arm>_<n>.log)")
+		hsTO        = flag.Duration("hs-timeout", 5*time.Second, "SOCKS connect timeout for streams after the first")
 	)
 	flag.Parse()
 
@@ -75,7 +78,14 @@ func main() {
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
-	for _, a := range arms {
+	if *fixedClient != "" && *fixedServer != "" {
+		fmt.Fprintln(os.Stderr, "bench: only one peer can be fixed")
+		os.Exit(2)
+	}
+	for _, a := range append(arms, *fixedClient, *fixedServer) {
+		if a == "" {
+			continue
+		}
 		if _, err := os.Stat(a); err != nil {
 			fmt.Fprintf(os.Stderr, "bench: arm binary %q: %v\n", a, err)
 			os.Exit(2)
@@ -92,6 +102,8 @@ func main() {
 	}
 
 	cfg := config{
+		fixedClient:      *fixedClient,
+		fixedServer:      *fixedServer,
 		samples:          *samples,
 		concurrencies:    concs,
 		warmup:           *warmup,
@@ -156,6 +168,8 @@ func main() {
 }
 
 type config struct {
+	fixedClient      string
+	fixedServer      string
 	samples          int
 	concurrencies    []int
 	warmup           time.Duration
@@ -223,7 +237,11 @@ func runSubRun(arm string, concurrency, sample, order int, cfg config) row {
 	}
 	serverArgs = append(serverArgs, cfg.extra...)
 	serverArgs = append(serverArgs, cfg.extraServer...)
-	serverCmd := exec.Command(arm, serverArgs...)
+	server := cfg.fixedServer
+	if server == "" {
+		server = arm
+	}
+	serverCmd := exec.Command(server, serverArgs...)
 	serverCmd.Stdout, serverCmd.Stderr = logS, logS
 	if err := serverCmd.Start(); err != nil {
 		r.err = "start server: " + err.Error()
@@ -248,7 +266,11 @@ func runSubRun(arm string, concurrency, sample, order int, cfg config) row {
 	}
 	clientArgs = append(clientArgs, cfg.extra...)
 	clientArgs = append(clientArgs, cfg.extraClient...)
-	clientCmd := exec.Command(arm, clientArgs...)
+	client := cfg.fixedClient
+	if client == "" {
+		client = arm
+	}
+	clientCmd := exec.Command(client, clientArgs...)
 	clientCmd.Stdout, clientCmd.Stderr = logC, logC
 	if err := clientCmd.Start(); err != nil {
 		r.err = "start client: " + err.Error()

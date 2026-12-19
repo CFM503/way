@@ -59,7 +59,7 @@ import (
 // ============================================================================
 // GOWAY 版本号定义 (发布新版本时在此修改)
 // ============================================================================
-const Version = "1.8.37"
+const Version = "1.8.38"
 
 const (
 	// MaxWSFrameSize matches the largest frame the sender side can build
@@ -133,8 +133,6 @@ func (p *maskPRNG) randIntn(n int) int {
 	return int(p.next32() % uint32(n))
 }
 
-// Small-frame stack threshold for readWSFrame pool optimization
-const smallFrameSize = 512
 const (
 	AnsiReset   = "\033[0m"
 	AnsiCyan    = "\033[36m"
@@ -585,8 +583,6 @@ func tuiRefreshLoop(cfg *Config, shutdown <-chan struct{}) {
 
 // --- Crypto ---
 
-const cryptoChunkSize = 262144 // 256KB pre-expanded key chunk (increased from 64KB)
-
 // Application-layer cipher modes. cipherModeXOR is the legacy repeating
 // keystream (wire-compatible with every prior release); cipherModeAEAD is
 // opt-in via -cipher aead on BOTH ends: per-frame AES-256-GCM with a
@@ -612,12 +608,6 @@ type Crypto struct {
 	gcm         cipher.AEAD   // AEAD mode: AES-256-GCM built once
 	noncePrefix [4]byte       // AEAD: random per-process nonce prefix
 	frameCtr    atomic.Uint64 // AEAD: frame counter; prefix+counter is unique per process
-}
-
-// NewCrypto builds the legacy XOR cipher (wire-compatible with all prior
-// releases; also the mode used by unit tests).
-func NewCrypto(key string) *Crypto {
-	return NewCryptoMode(key, cipherModeXOR)
 }
 
 func NewCryptoMode(key string, mode int) *Crypto {
@@ -676,16 +666,18 @@ func (c *Crypto) fillNonce(dst []byte) {
 // layout [nonce|ciphertext|tag], using buf's capacity; requires
 // cap(buf[:plainLen]) >= plainLen+aeadOverhead. Returns the sealed length.
 func (c *Crypto) SealRegion(buf []byte, plainLen int) int {
-	region := buf[:plainLen+aeadOverhead]
-	ct := region[aeadNonceSize:]
-	// Move the plaintext past the nonce slot FIRST — fillNonce overwrites
-	// buf[:12], which is still part of the plaintext until it is shifted.
-	copy(ct, buf[:plainLen])
-	nonce := region[:aeadNonceSize]
+	buf = buf[:plainLen+aeadOverhead]
+	copy(buf[aeadNonceSize:], buf[:plainLen])
+	return c.sealPrepared(buf, plainLen)
+}
+
+// Bulk reads leave room for the nonce, so sealing needs no payload shift.
+func (c *Crypto) sealPrepared(buf []byte, n int) int {
+	nonce := buf[:aeadNonceSize]
 	c.fillNonce(nonce)
-	plain := ct[:plainLen]
-	c.gcm.Seal(plain[:0], nonce, plain, nil) // in-place encrypt + append tag
-	return plainLen + aeadOverhead
+	plain := buf[aeadNonceSize : aeadNonceSize+n]
+	c.gcm.Seal(plain[:0], nonce, plain, nil)
+	return n + aeadOverhead
 }
 
 // OpenRegion decrypts an in-place [nonce|ciphertext|tag] region and returns
@@ -713,9 +705,9 @@ func (c *Crypto) sealFrame(plain []byte) []byte {
 		return plain
 	}
 	out := make([]byte, len(plain)+aeadOverhead)
-	copy(out, plain)
-	n := c.SealRegion(out, len(plain))
-	return out[:n]
+	copy(out[aeadNonceSize:], plain)
+	c.sealPrepared(out, len(plain))
+	return out
 }
 
 // okCiphered returns the encrypted "OK\n" auth response for the active
@@ -724,12 +716,7 @@ func okCiphered(c *Crypto) []byte {
 	if c == nil {
 		return okBytes
 	}
-	ok := []byte("OK\n")
-	if c.isXOR() {
-		c.TransformInPlace(ok)
-		return ok
-	}
-	return c.sealFrame(ok)
+	return c.sealFrame([]byte("OK\n"))
 }
 
 // relayCrypto selects the cipher applied to NON-MUX relay payloads. The
@@ -744,10 +731,22 @@ func relayCrypto(cfg *Config) *Crypto {
 }
 
 func (c *Crypto) TransformInPlace(data []byte) {
-	if c == nil || len(data) == 0 {
-		return
+	if c != nil {
+		c.mask(data, []byte{0, 0, 0, 0})
 	}
-	k0, k1, k2, k3 := c.k0, c.k1, c.k2, c.k3
+}
+
+// Apply the key and WebSocket mask in one pass, in native byte order.
+func (c *Crypto) mask(data, mk []byte) {
+	m := uint64(binary.NativeEndian.Uint32(mk))
+	m |= m << 32
+	k0, k1, k2, k3 := m, m, m, m
+	if c != nil {
+		k0 ^= c.k0
+		k1 ^= c.k1
+		k2 ^= c.k2
+		k3 ^= c.k3
+	}
 	n := len(data)
 	i := 0
 	// Bulk: 32-byte unrolled XOR against register-resident 64-bit key words
@@ -758,26 +757,14 @@ func (c *Crypto) TransformInPlace(data []byte) {
 		binary.NativeEndian.PutUint64(d[16:24], binary.NativeEndian.Uint64(d[16:24])^k2)
 		binary.NativeEndian.PutUint64(d[24:32], binary.NativeEndian.Uint64(d[24:32])^k3)
 	}
-	// Tail: byte-by-byte for remainder (< 32 bytes)
-	for ; i < n; i++ {
-		data[i] ^= c.key[i&31]
-	}
-}
-
-func xorMaskInPlace(payload []byte, mk []byte) {
-	maskWord := binary.NativeEndian.Uint32(mk)
-	mask64 := uint64(maskWord) | (uint64(maskWord) << 32)
-	n := len(payload)
-	i := 0
-	for ; i+32 <= n; i += 32 {
-		d := payload[i : i+32 : i+32]
-		binary.NativeEndian.PutUint64(d[0:8], binary.NativeEndian.Uint64(d[0:8])^mask64)
-		binary.NativeEndian.PutUint64(d[8:16], binary.NativeEndian.Uint64(d[8:16])^mask64)
-		binary.NativeEndian.PutUint64(d[16:24], binary.NativeEndian.Uint64(d[16:24])^mask64)
-		binary.NativeEndian.PutUint64(d[24:32], binary.NativeEndian.Uint64(d[24:32])^mask64)
-	}
-	for ; i < n; i++ {
-		payload[i] ^= mk[i&3]
+	if c == nil {
+		for ; i < n; i++ {
+			data[i] ^= mk[i&3]
+		}
+	} else {
+		for ; i < n; i++ {
+			data[i] ^= c.key[i&31] ^ mk[i&3]
+		}
 	}
 }
 
@@ -1475,19 +1462,6 @@ func initProfileTLSConfigs(base *tls.Config) {
 	}
 }
 
-func pickProfileTLSConfig() *tls.Config {
-	if len(profileTLSConfigs) == 0 {
-		return &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			MaxVersion: tls.VersionTLS13,
-		}
-	}
-	prng := maskPool.Get().(*maskPRNG)
-	idx := prng.randIntn(len(profileTLSConfigs))
-	maskPool.Put(prng)
-	return profileTLSConfigs[idx]
-}
-
 // getProfileTLSConfigForHost returns a TLS config matching profileIdx and
 // serverName without cloning when serverName matches the pre-bound default.
 func getProfileTLSConfigForHost(profileIdx int, serverName string) *tls.Config {
@@ -1537,239 +1511,55 @@ func sanitizeHeader(value string) string {
 
 // --- WebSocket Framing ---
 
-func getWSHeader(dataLen int, opcode byte, masked bool) []byte {
-	var buf [14]byte
-	buf[0] = 0b10000000 | opcode
-	maskBit := byte(0)
+// encodeWSFrame assembles the header in the reserved space before the payload.
+func encodeWSFrame(buf []byte, off, n int, opcode byte, masked bool, prng *maskPRNG, crypto *Crypto) ([]byte, error) {
+	header := 2
+	if n >= 65536 {
+		header = 10
+	} else if n >= 126 {
+		header = 4
+	}
+	start := off - header
 	if masked {
-		maskBit = 128
+		start -= 4
 	}
-	n := 2
-	if dataLen < 126 {
-		buf[1] = byte(dataLen) | maskBit
-	} else if dataLen < 65536 {
-		buf[1] = 126 | maskBit
-		binary.BigEndian.PutUint16(buf[2:4], uint16(dataLen))
-		n = 4
-	} else {
-		buf[1] = 127 | maskBit
-		binary.BigEndian.PutUint64(buf[2:10], uint64(dataLen))
-		n = 10
-	}
-	return buf[:n]
-}
-
-func writeWSFramePreallocated(w io.Writer, buf []byte, payloadOffset int, payloadLen int, opcode byte, masked bool) error {
-	hdrLen := 2
-	if payloadLen >= 65536 {
-		hdrLen = 10
-	} else if payloadLen >= 126 {
-		hdrLen = 4
-	}
-
-	var frameStart int
-	if masked {
-		frameStart = payloadOffset - 4 - hdrLen
-	} else {
-		frameStart = payloadOffset - hdrLen
-	}
-
-	if frameStart < 0 {
-		return errors.New("buffer pre-padding is insufficient")
-	}
-
-	buf[frameStart] = 0b10000000 | opcode
-	maskBit := byte(0)
-	if masked {
-		maskBit = 128
-	}
-
-	if payloadLen < 126 {
-		buf[frameStart+1] = byte(payloadLen) | maskBit
-	} else if payloadLen < 65536 {
-		buf[frameStart+1] = 126 | maskBit
-		binary.BigEndian.PutUint16(buf[frameStart+2:frameStart+4], uint16(payloadLen))
-	} else {
-		buf[frameStart+1] = 127 | maskBit
-		binary.BigEndian.PutUint64(buf[frameStart+2:frameStart+10], uint64(payloadLen))
-	}
-
-	if masked {
-		mkOffset := frameStart + hdrLen
-		mk := buf[mkOffset : mkOffset+4]
-		prng := maskPool.Get().(*maskPRNG)
-		readMask(mk, prng)
-		maskPool.Put(prng)
-
-		xorMaskInPlace(buf[payloadOffset:payloadOffset+payloadLen], mk)
-	}
-
-	var totalLen int
-	if masked {
-		totalLen = hdrLen + 4 + payloadLen
-	} else {
-		totalLen = hdrLen + payloadLen
-	}
-
-	_, err := w.Write(buf[frameStart : frameStart+totalLen])
-	return err
-}
-
-// writeWSFramePreallocatedFast is identical to writeWSFramePreallocated but
-// uses a caller-supplied maskPRNG instead of crypto/rand for mask generation.
-// Called from relay goroutines; saves one getrandom() syscall (~300ns) per frame.
-func writeWSFramePreallocatedFast(w io.Writer, buf []byte, payloadOffset int, payloadLen int, opcode byte, prng *maskPRNG) error {
-	hdrLen := 2
-	if payloadLen >= 65536 {
-		hdrLen = 10
-	} else if payloadLen >= 126 {
-		hdrLen = 4
-	}
-
-	frameStart := payloadOffset - 4 - hdrLen
-	if frameStart < 0 {
-		return errors.New("buffer pre-padding is insufficient")
-	}
-
-	buf[frameStart] = 0b10000000 | opcode
-
-	if payloadLen < 126 {
-		buf[frameStart+1] = byte(payloadLen) | 128
-	} else if payloadLen < 65536 {
-		buf[frameStart+1] = 126 | 128
-		binary.BigEndian.PutUint16(buf[frameStart+2:frameStart+4], uint16(payloadLen))
-	} else {
-		buf[frameStart+1] = 127 | 128
-		binary.BigEndian.PutUint64(buf[frameStart+2:frameStart+10], uint64(payloadLen))
-	}
-
-	mkOffset := frameStart + hdrLen
-	mk := buf[mkOffset : mkOffset+4]
-	readMask(mk, prng) // fast xorshift64 — no syscall
-
-	xorMaskInPlace(buf[payloadOffset:payloadOffset+payloadLen], mk)
-
-	_, err := w.Write(buf[frameStart : frameStart+hdrLen+4+payloadLen])
-	return err
-}
-
-// writeMuxFrameFused wraps a pre-encoded MUX region in its WS frame while
-// applying the cipher keystream and the WS mask in a SINGLE pass
-// (word ^ keystream ^ mask64). It replaces the old two-pass sequence
-// (Crypto.TransformInPlace at enqueue + mask-only write here) on the client
-// MUX hot path, halving bulk memory traffic. Offset semantics are identical
-// to the two-pass version (region-relative, matching TransformInPlace), so
-// wire bytes after receiver-side invert are bit-identical.
-// crypto == nil degrades to the mask-only fast path.
-func encodeMuxFrameFused(buf []byte, payloadOffset int, payloadLen int, opcode byte, prng *maskPRNG, crypto *Crypto) ([]byte, error) {
-	hdrLen := 2
-	if payloadLen >= 65536 {
-		hdrLen = 10
-	} else if payloadLen >= 126 {
-		hdrLen = 4
-	}
-
-	frameStart := payloadOffset - 4 - hdrLen
-	if frameStart < 0 {
+	if start < 0 {
 		return nil, errors.New("buffer pre-padding is insufficient")
 	}
-
-	buf[frameStart] = 0b10000000 | opcode
-
-	if payloadLen < 126 {
-		buf[frameStart+1] = byte(payloadLen) | 128
-	} else if payloadLen < 65536 {
-		buf[frameStart+1] = 126 | 128
-		binary.BigEndian.PutUint16(buf[frameStart+2:frameStart+4], uint16(payloadLen))
-	} else {
-		buf[frameStart+1] = 127 | 128
-		binary.BigEndian.PutUint64(buf[frameStart+2:frameStart+10], uint64(payloadLen))
+	frame := buf[start : off+n]
+	frame[0] = 0x80 | opcode
+	switch header {
+	case 2:
+		frame[1] = byte(n)
+	case 4:
+		frame[1] = 126
+		binary.BigEndian.PutUint16(frame[2:4], uint16(n))
+	case 10:
+		frame[1] = 127
+		binary.BigEndian.PutUint64(frame[2:10], uint64(n))
 	}
-
-	mkOffset := frameStart + hdrLen
-	mk := buf[mkOffset : mkOffset+4]
-	readMask(mk, prng) // fast xorshift64 — no syscall
-
-	region := buf[payloadOffset : payloadOffset+payloadLen]
-	if crypto == nil {
-		xorMaskInPlace(region, mk)
+	payload := buf[off : off+n]
+	if masked {
+		frame[1] |= 128
+		mk := frame[header : header+4]
+		if prng == nil {
+			rand.Read(mk)
+		} else {
+			readMask(mk, prng)
+		}
+		crypto.mask(payload, mk)
 	} else {
-		maskWord := binary.NativeEndian.Uint32(mk)
-		mask64 := uint64(maskWord) | (uint64(maskWord) << 32)
-		km0 := crypto.k0 ^ mask64
-		km1 := crypto.k1 ^ mask64
-		km2 := crypto.k2 ^ mask64
-		km3 := crypto.k3 ^ mask64
-		i := 0
-		for ; i+32 <= payloadLen; i += 32 {
-			d := region[i : i+32 : i+32]
-			binary.NativeEndian.PutUint64(d[0:8], binary.NativeEndian.Uint64(d[0:8])^km0)
-			binary.NativeEndian.PutUint64(d[8:16], binary.NativeEndian.Uint64(d[8:16])^km1)
-			binary.NativeEndian.PutUint64(d[16:24], binary.NativeEndian.Uint64(d[16:24])^km2)
-			binary.NativeEndian.PutUint64(d[24:32], binary.NativeEndian.Uint64(d[24:32])^km3)
-		}
-		for ; i < payloadLen; i++ {
-			region[i] ^= crypto.key[i&31] ^ mk[i&3]
-		}
+		crypto.TransformInPlace(payload)
 	}
-
-	return buf[frameStart : frameStart+hdrLen+4+payloadLen], nil
+	return frame, nil
 }
 
-func writeMuxFrameFused(w io.Writer, buf []byte, payloadOffset int, payloadLen int, opcode byte, prng *maskPRNG, crypto *Crypto) error {
-	slice, err := encodeMuxFrameFused(buf, payloadOffset, payloadLen, opcode, prng, crypto)
+func writeWSData(w io.Writer, buf []byte, n int, prng *maskPRNG, crypto *Crypto) error {
+	frame, err := encodeWSFrame(buf, 14, n, 0x2, prng != nil, prng, crypto)
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(slice)
-	return err
-}
-
-// writeMuxFrameUnmasked wraps a pre-encoded MUX region in an UNMASKED WS
-// frame while applying the cipher keystream in a single pass — the server
-// egress counterpart of writeMuxFrameFused. Server→client frames are never
-// masked, so there is no mask key; XOR is region-relative and matches
-// Crypto.TransformInPlace (offset resets per call region). crypto == nil is
-// a pure header assembly pass.
-func encodeMuxFrameUnmasked(buf []byte, payloadOffset int, payloadLen int, opcode byte, crypto *Crypto) ([]byte, error) {
-	hdrLen := 2
-	if payloadLen >= 65536 {
-		hdrLen = 10
-	} else if payloadLen >= 126 {
-		hdrLen = 4
-	}
-
-	frameStart := payloadOffset - hdrLen
-	if frameStart < 0 {
-		return nil, errors.New("buffer pre-padding is insufficient")
-	}
-
-	buf[frameStart] = 0b10000000 | opcode
-
-	if payloadLen < 126 {
-		buf[frameStart+1] = byte(payloadLen)
-	} else if payloadLen < 65536 {
-		buf[frameStart+1] = 126
-		binary.BigEndian.PutUint16(buf[frameStart+2:frameStart+4], uint16(payloadLen))
-	} else {
-		buf[frameStart+1] = 127
-		binary.BigEndian.PutUint64(buf[frameStart+2:frameStart+10], uint64(payloadLen))
-	}
-
-	region := buf[payloadOffset : payloadOffset+payloadLen]
-	if crypto != nil {
-		crypto.TransformInPlace(region)
-	}
-
-	return buf[frameStart : frameStart+hdrLen+payloadLen], nil
-}
-
-func writeMuxFrameUnmasked(w io.Writer, buf []byte, payloadOffset int, payloadLen int, opcode byte, crypto *Crypto) error {
-	slice, err := encodeMuxFrameUnmasked(buf, payloadOffset, payloadLen, opcode, crypto)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(slice)
+	_, err = w.Write(frame)
 	return err
 }
 
@@ -1788,68 +1578,20 @@ func (lw *lockedWSWriter) Write(p []byte) (int, error) {
 }
 
 func writeWSFrame(w io.Writer, data []byte, opcode byte, masked bool) error {
-	if !masked {
-		header := getWSHeader(len(data), opcode, false)
-		// Pack small unmasked frames (handshakes, OK responses, and all <=125B
-		// control/Pong frames) on the stack so the frame lands in a single
-		// atomic w.Write call without splitting header and payload.
-		if total := len(header) + len(data); total <= smallFrameSize+14 {
-			var stackBuf [smallFrameSize + 14]byte
-			copy(stackBuf[:len(header)], header)
-			copy(stackBuf[len(header):total], data)
-			_, err := w.Write(stackBuf[:total])
-			return err
-		}
-		bufs := net.Buffers{header, data}
-		_, err := bufs.WriteTo(w)
+	// Control and handshake payloads are caller-owned. Use one write.
+	buf := make([]byte, 14+len(data))
+	copy(buf[14:], data)
+	frame, err := encodeWSFrame(buf, 14, len(data), opcode, masked, nil, nil)
+	if err != nil {
 		return err
 	}
-
-	dl := len(data)
-	hdrLen := 2
-	if dl >= 65536 {
-		hdrLen = 10
-	} else if dl >= 126 {
-		hdrLen = 4
-	}
-	total := hdrLen + 4 + dl
-	var frame []byte
-	var stackBuf [smallFrameSize + 14]byte
-	if total <= len(stackBuf) {
-		frame = stackBuf[:total]
-	} else {
-		frame = make([]byte, total)
-	}
-
-	frame[0] = 0b10000000 | opcode
-	if dl < 126 {
-		frame[1] = byte(dl) | 128
-	} else if dl < 65536 {
-		frame[1] = 126 | 128
-		binary.BigEndian.PutUint16(frame[2:4], uint16(dl))
-	} else {
-		frame[1] = 127 | 128
-		binary.BigEndian.PutUint64(frame[2:10], uint64(dl))
-	}
-
-	mk := frame[hdrLen : hdrLen+4]
-	rand.Read(mk) // handshake path: crypto/rand is fine here (not per-frame hot path)
-
-	copy(frame[hdrLen+4:], data)
-	xorMaskInPlace(frame[hdrLen+4:], mk)
-
-	_, err := w.Write(frame)
+	_, err = w.Write(frame)
 	return err
 }
 
 func optimizeSocket(conn net.Conn, cfg *Config) {
-	var netConn net.Conn = conn
-	if tlsConn, ok := conn.(*tls.Conn); ok {
-		netConn = tlsConn.NetConn()
-	}
-
-	tcpConn, ok := netConn.(*net.TCPConn)
-	if !ok {
+	tcpConn := extractTCPConn(conn)
+	if tcpConn == nil {
 		return
 	}
 	if !cfg.NoTcpNoDelay {
@@ -1865,11 +1607,19 @@ func optimizeSocket(conn net.Conn, cfg *Config) {
 			logDebug("SetKeepAlivePeriod failed: %v", err)
 		}
 	}
-	if cfg.SocketBuffer > 0 {
-		if err := tcpConn.SetReadBuffer(cfg.SocketBuffer * 1024); err != nil {
+	size := cfg.SocketBuffer
+	// A lone Windows loopback flow benefits from room for four jumbo
+	// frames. Leave busy listeners and remote paths to TCP auto-tuning.
+	if size == 0 && runtime.GOOS == "windows" && atomic.LoadInt64(&stats.activeConns) <= 1 {
+		if addr, ok := tcpConn.RemoteAddr().(*net.TCPAddr); ok && addr.IP.IsLoopback() {
+			size = 512
+		}
+	}
+	if size > 0 {
+		if err := tcpConn.SetReadBuffer(size * 1024); err != nil {
 			logDebug("SetReadBuffer failed: %v", err)
 		}
-		if err := tcpConn.SetWriteBuffer(cfg.SocketBuffer * 1024); err != nil {
+		if err := tcpConn.SetWriteBuffer(size * 1024); err != nil {
 			logDebug("SetWriteBuffer failed: %v", err)
 		}
 	}
@@ -1939,6 +1689,15 @@ func refreshWriteDeadline(conn writeDeadlineSetter, timeout time.Duration, lastS
 	}
 	if deadlineThrottle(lastSet) {
 		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	}
+}
+
+// An active direction keeps both reads alive. Writes have independent deadlines.
+func refreshRelayDeadlines(src, dst readDeadlineSetter, timeout time.Duration, last *time.Time) {
+	if timeout > 0 && deadlineThrottle(last) {
+		until := last.Add(timeout)
+		_ = src.SetReadDeadline(until)
+		_ = dst.SetReadDeadline(until)
 	}
 }
 
@@ -2406,28 +2165,6 @@ func (p *ConnPool) Get() *PooledConn {
 	return conn
 }
 
-// Put adds a connection into the pool (used during pre-warming and testing).
-// Note: In active relay paths, once a connection sends its target header
-// it is dedicated to that relay and closed on exit (must never be re-Put).
-func (p *ConnPool) Put(conn *PooledConn) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.closed || len(p.conns) >= p.maxSize {
-		conn.wsConn.Close()
-		return
-	}
-
-	// Check if connection is still valid
-	if time.Since(conn.created) > p.maxAge {
-		conn.wsConn.Close()
-		return
-	}
-
-	conn.lastUsed = time.Now()
-	p.conns = append(p.conns, conn)
-}
-
 func (p *ConnPool) Close() {
 	p.stopOnce.Do(func() {
 		close(p.stopChan)
@@ -2444,14 +2181,70 @@ func (p *ConnPool) Close() {
 // Global connection pool (initialized in main)
 var connPool *ConnPool
 
-// readWSFrameInto reads one WebSocket data frame from r, writing any Ping replies
-// to w. buf is used as scratch space; if the payload fits it is returned as a
-// sub-slice of buf (zero alloc). If not, a heap slice is allocated.
-// For the handshake path (readWSFrame), pass a nil buf — small payloads are
-// read on the stack and handed back as a heap copy, large payloads are read
-// straight into the heap slice returned to the caller (no intermediate copy).
-func readWSFrameInto(r io.Reader, w io.Writer, buf []byte, crypto *Crypto) ([]byte, error) {
-	return readWSFrameIntoFused(r, w, buf, crypto)
+// During sustained large transfers, read the next binary frame directly
+// into its final buffer. The previous length is only a read size hint.
+// Short, split and interleaved frames still use the general parser.
+type wsBulkReader struct {
+	br             *bufio.Reader
+	hint           int
+	saved, pending []byte
+}
+
+func (r *wsBulkReader) Read(dst []byte) (int, error) {
+	if len(r.pending) == 0 {
+		return r.br.Read(dst)
+	}
+	n := copy(dst, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
+}
+
+func (r *wsBulkReader) next(w io.Writer, buf []byte, crypto *Crypto) ([]byte, error) {
+	if r.hint >= 65536 && len(r.pending) == 0 && r.br.Buffered() == 0 {
+		n, err := r.br.Read(buf[:min(r.hint, len(buf))])
+		if n == 0 && err != nil {
+			return nil, err
+		}
+		if n >= 14 && buf[0] == 0x82 && buf[1]&127 == 127 {
+			length := binary.BigEndian.Uint64(buf[2:10])
+			header := 10
+			if buf[1]&128 != 0 {
+				header = 14
+			}
+			if length <= uint64(min(len(buf)-14, MaxWSFrameSize)) {
+				end := header + int(length)
+				if n > end {
+					r.saved = append(r.saved[:0], buf[end:n]...)
+					r.pending = r.saved
+				} else if n < end {
+					if _, err := io.ReadFull(r.br, buf[n:end]); err != nil {
+						return nil, err
+					}
+				}
+				r.hint = end
+				return decodeWSData(buf[header:end], buf[10:header], crypto)
+			}
+		}
+		// The read can contain part of the next frame. Preserve those bytes
+		// independently of the buffer passed on to the stream consumer.
+		r.saved = append(r.saved[:0], buf[:n]...)
+		r.pending = r.saved
+	}
+	data, err := readWSFrameIntoFused(r, w, buf[14:], crypto)
+	r.hint = len(data) + 10
+	return data, err
+}
+
+func decodeWSData(data, mask []byte, crypto *Crypto) ([]byte, error) {
+	if len(mask) > 0 {
+		crypto.xorOnly().mask(data, mask)
+	} else {
+		crypto.xorOnly().TransformInPlace(data)
+	}
+	if !crypto.isXOR() {
+		return crypto.OpenRegion(data)
+	}
+	return data, nil
 }
 
 // readWSFrameIntoFused reads one WebSocket data frame from r, writing any Ping replies
@@ -2518,95 +2311,27 @@ func readWSFrameIntoFused(r io.Reader, w io.Writer, buf []byte, crypto *Crypto) 
 			maskKey = [4]byte{hdrBuf[0], hdrBuf[1], hdrBuf[2], hdrBuf[3]}
 		}
 
-		// Buffer selection:
-		//   relay path  (buf != nil): use caller's buf if it fits, else heap-alloc.
-		//   handshake path (buf == nil): stack for small frames; large frames are
-		//   read directly into the heap slice handed back to the caller.
 		var payload []byte
-		var heapOwned []byte
-
-		if buf != nil {
-			// relay path — zero-copy into caller's buffer when possible
-			if payloadLen <= uint64(len(buf)) {
-				payload = buf[:payloadLen]
-			} else {
-				payload = make([]byte, payloadLen)
-			}
+		if payloadLen > uint64(len(buf)) {
+			payload = make([]byte, payloadLen)
 		} else {
-			// handshake path
-			var stackBuf [smallFrameSize]byte
-			if payloadLen <= smallFrameSize {
-				payload = stackBuf[:payloadLen]
-			} else {
-				heapOwned = make([]byte, payloadLen)
-				payload = heapOwned
-			}
+			payload = buf[:payloadLen]
 		}
-
 		if _, err := io.ReadFull(r, payload); err != nil {
 			return nil, err
 		}
 
-		// Ingress unmask + decryption:
-		// Data frames: single-pass fused 64-bit XOR when masked and legacy
-		// XOR crypto; AEAD mode only unmasks here (the WS mask is stripped
-		// first) and then opens [nonce|ct|tag] in place.
-		// Control frames: unmask only (RFC 6455 control payloads are never ciphered).
 		if opcode < 0x8 {
-			aead := crypto != nil && !crypto.isXOR()
-			if masked && crypto != nil && !aead {
-				maskWord := binary.NativeEndian.Uint32(maskKey[:])
-				mask64 := uint64(maskWord) | (uint64(maskWord) << 32)
-				km0 := crypto.k0 ^ mask64
-				km1 := crypto.k1 ^ mask64
-				km2 := crypto.k2 ^ mask64
-				km3 := crypto.k3 ^ mask64
-				n := len(payload)
-				i := 0
-				for ; i+32 <= n; i += 32 {
-					d := payload[i : i+32 : i+32]
-					binary.NativeEndian.PutUint64(d[0:8], binary.NativeEndian.Uint64(d[0:8])^km0)
-					binary.NativeEndian.PutUint64(d[8:16], binary.NativeEndian.Uint64(d[8:16])^km1)
-					binary.NativeEndian.PutUint64(d[16:24], binary.NativeEndian.Uint64(d[16:24])^km2)
-					binary.NativeEndian.PutUint64(d[24:32], binary.NativeEndian.Uint64(d[24:32])^km3)
-				}
-				for ; i < n; i++ {
-					payload[i] ^= crypto.key[i&31] ^ maskKey[i&3]
-				}
-			} else if masked {
-				xorMaskInPlace(payload, maskKey[:])
-			} else if crypto != nil && !aead {
-				crypto.TransformInPlace(payload)
+			if masked {
+				return decodeWSData(payload, maskKey[:], crypto)
 			}
-			if aead {
-				var openErr error
-				payload, openErr = crypto.OpenRegion(payload)
-				if openErr != nil {
-					return nil, openErr
-				}
-			}
-		} else if masked {
-			xorMaskInPlace(payload, maskKey[:])
+			return decodeWSData(payload, nil, crypto)
 		}
-
+		if masked {
+			(*Crypto)(nil).mask(payload, maskKey[:])
+		}
 		switch opcode {
-		case 0x1, 0x2: // Text, Binary
-			if buf != nil {
-				// relay path — payload already lives in caller's buffer
-				return payload, nil
-			}
-			if heapOwned != nil {
-				// handshake path, large frame — read straight into the
-				// heap slice we hand back, no copy (payload may be shorter
-				// than the wire frame after AEAD open)
-				return payload, nil
-			}
-			// handshake path, stack payload — must return a heap slice
-			// (len(payload), not the wire payloadLen: AEAD open shrinks it)
-			heapPayload := make([]byte, len(payload))
-			copy(heapPayload, payload)
-			return heapPayload, nil
-		case 0x8: // Close
+		case 0x8:
 			return nil, io.EOF
 		case 0x9: // Ping
 			if w != nil {
@@ -2621,6 +2346,10 @@ func readWSFrameIntoFused(r io.Reader, w io.Writer, buf []byte, crypto *Crypto) 
 			// Discard pong and continue reading
 		default:
 			return nil, fmt.Errorf("unexpected websocket opcode: 0x%X", opcode)
+		}
+		if _, mux := w.(*muxOutboundWriter); mux {
+			// Let readLoop refresh the read deadline on a peer heartbeat.
+			return nil, nil
 		}
 	}
 }
@@ -2646,7 +2375,7 @@ func main() {
 	muxSessionsFlag := flag.Int("mux-sessions", 8, "Number of parallel physical Mux sessions (default 8, max 64)")
 	muxWindowFlag := flag.Int("mux-window", 0, "MUX per-stream receive window in KiB (64..1048576, default 0 = auto adaptive)")
 	wFlag := flag.Int("W", 128, "App Buffer Size in KB (default 128KB, recommend 256-1024 for high-throughput streaming)")
-	sockBufFlag := flag.Int("socket-buffer", 0, "Kernel Socket Buffer in KB (default 0 = OS auto-tuning)")
+	sockBufFlag := flag.Int("socket-buffer", 0, "TCP socket buffer in KiB (default 0 = automatic)")
 	noDelayFlag := flag.Bool("no-tcp-nodelay", false, "Disable TCP_NODELAY (disable Nagle bypass)")
 	keepAliveFlag := flag.Bool("no-tcp-keepalive", false, "Disable TCP KeepAlive probes")
 	dnsFlag := flag.String("dns", "", "Remote DNS server IP for target host resolution (e.g. 8.8.8.8)")
@@ -2704,7 +2433,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  -W int\n")
 		fmt.Fprintf(os.Stderr, "        App Buffer Size in KB (default 128, recommend 512-1024 for 4K streaming)\n")
 		fmt.Fprintf(os.Stderr, "  -socket-buffer int\n")
-		fmt.Fprintf(os.Stderr, "        Kernel Socket Buffer in KB (default 0 = OS auto-tuning)\n")
+		fmt.Fprintf(os.Stderr, "        TCP socket buffer in KiB (default 0 = automatic)\n")
 		fmt.Fprintf(os.Stderr, "  -no-tcp-nodelay\n")
 		fmt.Fprintf(os.Stderr, "        Disable TCP_NODELAY (disable Nagle bypass)\n")
 		fmt.Fprintf(os.Stderr, "  -no-tcp-keepalive\n")
@@ -2811,18 +2540,11 @@ func main() {
 	if *muxWindowFlag > 0 {
 		muxInitialWindowKib = *muxWindowFlag
 		winBytes := int64(*muxWindowFlag) * 1024
-		bufLim := winBytes + 2*1024*1024
-		if bufLim < 4*1024*1024 {
-			bufLim = 4 * 1024 * 1024
-		}
-		muxClientStreamBufferLimit = bufLim
-		muxServerStreamBufferLimit = bufLim
-		halfWin := winBytes / 2
-		if muxWindowRefresh < halfWin {
-			muxRefundThreshold = muxWindowRefresh
-		} else {
-			muxRefundThreshold = halfWin
-		}
+		bufLim := max(winBytes+2*1024*1024, 4*1024*1024)
+		muxStreamBufferLimit = bufLim
+		// Older senders can request a full jumbo frame even on a tiny
+		// window. Refund early enough that a partial frame cannot block it.
+		muxRefundThreshold = min(muxWindowRefresh, winBytes/2, max(1, winBytes-maxMuxV2Chunk))
 		minSlots := int((bufLim + 65534) / 65535)
 		if minSlots > muxStreamIngressQueue {
 			muxStreamIngressQueue = minSlots
@@ -3001,7 +2723,7 @@ func main() {
 		if cfg.SocketBuffer > 0 {
 			bufInfo += fmt.Sprintf(" (Socket: %d KB)", cfg.SocketBuffer)
 		}
-		fmt.Printf(" [+] Memory:      %d MiB (%s profile, Window: %d MiB, Queue: %d)\n", adaptiveMemMiB, adaptiveTierName, muxInitialWindowKib/1024, muxStreamIngressQueue)
+		fmt.Printf(" [+] Memory:      %d MiB (%s profile, Window: %d KiB, Queue: %d)\n", adaptiveMemMiB, adaptiveTierName, muxInitialWindowKib, muxStreamIngressQueue)
 		fmt.Printf(" [+] Buffer:      %s\n", bufInfo)
 		fmt.Printf(" [+] Max Conns:   %d\n", cfg.MaxConns)
 		blockLocalActive := (cfg.Upstream != "" && cfg.BlockLocal) || (cfg.Upstream == "" && cfg.ServerBlockLocal)
@@ -3321,16 +3043,15 @@ var muxSmallBufPool = &sync.Pool{
 }
 
 var (
-	adaptiveMemMiB             int    = 4096
-	adaptiveTierName           string = "High-BDP"
-	adaptiveNonMuxPoolSize     int    = 16
-	muxClientStreamBufferLimit int64  = 36 * 1024 * 1024
-	muxServerStreamBufferLimit int64  = 36 * 1024 * 1024
-	muxStreamIngressQueue      int    = 1024
-	muxStreamAppQueue          int    = 1024
-	muxInitialWindowKib        int    = 32768
-	muxWindowRefresh           int64  = 2 * 1024 * 1024
-	muxRefundThreshold         int64  = 2 * 1024 * 1024
+	adaptiveMemMiB         int    = 4096
+	adaptiveTierName       string = "High-BDP"
+	adaptiveNonMuxPoolSize int    = 16
+	muxStreamBufferLimit   int64  = 36 * 1024 * 1024
+	muxStreamIngressQueue  int    = 1024
+	muxStreamAppQueue      int    = 1024
+	muxInitialWindowKib    int    = 32768
+	muxWindowRefresh       int64  = 2 * 1024 * 1024
+	muxRefundThreshold     int64  = 2 * 1024 * 1024
 )
 
 func init() {
@@ -3344,8 +3065,7 @@ func initAdaptiveMemoryProfile() {
 		adaptiveTierName = "Low-RAM"
 		muxInitialWindowKib = 4096
 		muxWindowRefresh = 512 * 1024
-		muxClientStreamBufferLimit = 6 * 1024 * 1024
-		muxServerStreamBufferLimit = 6 * 1024 * 1024
+		muxStreamBufferLimit = 6 * 1024 * 1024
 		muxStreamIngressQueue = 512
 		muxStreamAppQueue = 512
 		adaptiveNonMuxPoolSize = 4
@@ -3358,8 +3078,7 @@ func initAdaptiveMemoryProfile() {
 		adaptiveTierName = "Balanced"
 		muxInitialWindowKib = 16384
 		muxWindowRefresh = 2 * 1024 * 1024
-		muxClientStreamBufferLimit = 18 * 1024 * 1024
-		muxServerStreamBufferLimit = 18 * 1024 * 1024
+		muxStreamBufferLimit = 18 * 1024 * 1024
 		muxStreamIngressQueue = 768
 		muxStreamAppQueue = 768
 		adaptiveNonMuxPoolSize = 8
@@ -3369,18 +3088,12 @@ func initAdaptiveMemoryProfile() {
 		adaptiveTierName = "High-BDP"
 		muxInitialWindowKib = 32768
 		muxWindowRefresh = 2 * 1024 * 1024
-		muxClientStreamBufferLimit = 36 * 1024 * 1024
-		muxServerStreamBufferLimit = 36 * 1024 * 1024
+		muxStreamBufferLimit = 36 * 1024 * 1024
 		muxStreamIngressQueue = 1024
 		muxStreamAppQueue = 1024
 		adaptiveNonMuxPoolSize = 16
 	}
-	halfWin := int64(muxInitialWindowKib) * 1024 / 2
-	if muxWindowRefresh < halfWin {
-		muxRefundThreshold = muxWindowRefresh
-	} else {
-		muxRefundThreshold = halfWin
-	}
+	muxRefundThreshold = min(muxWindowRefresh, int64(muxInitialWindowKib)*512)
 }
 
 func detectSystemMemoryMiB() int {
@@ -3434,15 +3147,8 @@ func detectSystemMemoryMiB() int {
 	return mib
 }
 
-// creditGate throttles sends on one stream once the peer's VERSION frame
-// has been observed. Before negotiation it is Unbounded (v1 behavior);
-// Close switches it to pass-through so a dying stream can never park a
-// sender waiting for WINDOWs that will never arrive.
-//
-// Forward-optimization note (2026-09-23): the hot path (Acquire fast
-// attempt, Release) is lock-free — atomics only. enableMu serializes the
-// rare Enable/Close state transitions alone, so steady-state sends never
-// take a mutex (the previous per-chunk Mutex/Unlock pair is gone).
+// Once VERSION arrives, the gate enforces the peer's per-stream window.
+// Only state transitions take a lock. Close wakes blocked senders.
 type creditGate struct {
 	enableMu  sync.Mutex    // serializes Enable/Close transitions only
 	state     atomic.Int32  // gateUnbounded | gateBounded | gateClosed
@@ -3450,6 +3156,7 @@ type creditGate struct {
 	available atomic.Int64  // bounded credit, CAS-consumed
 	credit    chan struct{} // buffered(1): credit-release signal
 	done      chan struct{} // closed by Close: wakes every waiter
+	stall     *time.Timer   // reused exclusively by the stream's TCP sender
 }
 
 const (
@@ -3516,13 +3223,9 @@ func (g *creditGate) Release(n int64) {
 	if n <= 0 || g.state.Load() != gateBounded {
 		return
 	}
-	w := g.window.Load()
 	for {
 		avail := g.available.Load()
-		next := avail + n
-		if next > w {
-			next = w
-		}
+		next := min(avail+n, g.window.Load())
 		if g.available.CompareAndSwap(avail, next) {
 			break
 		}
@@ -3533,7 +3236,7 @@ func (g *creditGate) Release(n int64) {
 	}
 }
 
-// Close wakes all waiters; subsequent Acquire calls pass through.
+// Close wakes all waiters and prevents further DATA sends.
 func (g *creditGate) Close() {
 	g.enableMu.Lock()
 	if g.state.Load() != gateClosed {
@@ -3543,28 +3246,36 @@ func (g *creditGate) Close() {
 	g.enableMu.Unlock()
 }
 
-// Acquire consumes n bytes of credit, blocking while the window is
-// exhausted. Returns false only when the caller's wait channel (stream
-// closed) fires first; unbounded/closed states return true immediately.
-// n is clamped to the window so an oversized frame cannot deadlock.
+// Acquire reserves one chunk, sized by chunkSize to fit within half the window.
 // Fast path: one state load + one CAS, no mutex.
-func (g *creditGate) Acquire(n int, wait <-chan struct{}) bool {
+func (g *creditGate) Acquire(n int, timeout time.Duration) bool {
 	need := int64(n)
 	for {
-		if g.state.Load() != gateBounded {
-			return true
-		}
-		if w := g.window.Load(); need > w {
-			need = w
+		if state := g.state.Load(); state != gateBounded {
+			return state != gateClosed
 		}
 		avail := g.available.Load()
-		if avail >= need && g.available.CompareAndSwap(avail, avail-need) {
-			return true
+		if avail >= need {
+			if g.available.CompareAndSwap(avail, avail-need) {
+				return true
+			}
+			continue
+		}
+		// A TCP read deadline cannot wake a sender stalled on WINDOW.
+		var expired <-chan time.Time
+		if timeout > 0 {
+			if g.stall == nil {
+				g.stall = time.NewTimer(timeout)
+			} else {
+				g.stall.Reset(timeout)
+			}
+			expired = g.stall.C
 		}
 		select {
 		case <-g.credit:
 		case <-g.done:
-		case <-wait:
+			return false
+		case <-expired:
 			return false
 		}
 	}
@@ -3586,47 +3297,46 @@ func (f *muxDataFrame) release() {
 	f.data = nil
 }
 
-type MuxSessionInterface interface {
-	SendFrame(streamID uint32, cmd byte, payload []byte) error
-	RemoveStream(streamID uint32)
-}
-
-// MuxStream represents an individual multiplexed stream on the client side.
+// MuxStream owns the inbound FIFO and outbound flow control on either endpoint.
 type MuxStream struct {
-	id        uint32
-	session   MuxSessionInterface
-	readChan  chan muxDataFrame
-	curFrame  muxDataFrame
-	readBuf   []byte
-	readPos   int
-	closeOnce sync.Once
-	closed    chan struct{}
-	// readClosed is set only once the FIN (nil) frame has actually been
-	// placed into readChan — never while it is still queued in ingress
-	// behind undelivered data (that caused premature EOF / tail truncation).
-	readClosed atomic.Bool
-	// eofSeen (guarded by readMu) makes EOF sticky after Read consumed FIN.
-	eofSeen     bool
+	id          uint32
+	session     *muxSession
+	readChan    chan muxDataFrame
+	closeOnce   sync.Once
+	closed      chan struct{}
 	bufMu       sync.Mutex
 	queuedBytes int64
 	hasSpace    chan struct{}
-	onClose     func()
-	readMu      sync.Mutex
 	ingress     chan muxDataFrame
-	// inFlight counts frames admitted through ingress that have not yet been
-	// pushed into readChan (or abandoned). The direct-push fast path in
-	// enqueueDataFrame is allowed only while inFlight == 0: a stalled
-	// PushDataFrame holds its frame OUTSIDE ingress, so len(ingress)==0 does
-	// not imply ordering is safe — without this gate a later smaller frame
-	// bypassed the stalled one and reordered the stream (regression test:
-	// TestMuxStreamFastPathCannotReorderUnderBackpressure).
-	inFlight atomic.Int64
-	// W3 upload credit: bounded once the server's VERSION is observed.
-	sendGate *creditGate
+	// Includes frames being delivered outside ingress. Direct pushes cannot overtake them.
+	inFlight   atomic.Int64
+	sendGate   *creditGate
+	eofSent    atomic.Bool
+	targetMu   sync.Mutex
+	targetConn net.Conn
 }
 
-func newMuxStream(id uint32, session MuxSessionInterface) *MuxStream {
-	return &MuxStream{id: id, session: session, readChan: make(chan muxDataFrame, muxStreamAppQueue), closed: make(chan struct{}), hasSpace: make(chan struct{}, 1), sendGate: newCreditGate()}
+func newMuxStream(id uint32, session *muxSession) *MuxStream {
+	st := &MuxStream{id: id, session: session, readChan: make(chan muxDataFrame, muxStreamAppQueue),
+		closed: make(chan struct{}), hasSpace: make(chan struct{}, 1), sendGate: newCreditGate()}
+	if w := session.peerWindow.Load(); w > 0 {
+		st.sendGate.Enable(w)
+	}
+	return st
+}
+
+func (s *MuxStream) tryDeliver(frame muxDataFrame) bool {
+	size := int64(len(frame.data))
+	if s.queuedBytes+size > muxStreamBufferLimit {
+		return false
+	}
+	select {
+	case s.readChan <- frame:
+		s.queuedBytes += size
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *MuxStream) enqueueDataFrame(frame muxDataFrame) bool {
@@ -3638,23 +3348,9 @@ func (s *MuxStream) enqueueDataFrame(frame muxDataFrame) bool {
 		return false
 	default:
 	}
-	dataLen := int64(len(frame.data))
-	// Fast path: if ingress queue is empty, NO frame is in flight between
-	// ingress and readChan (inFlight == 0), and the byte budget allows,
-	// bypass deliveryLoop directly into readChan. inFlight gating is what
-	// preserves per-stream FIFO: without it a smaller frame overtakes a
-	// stalled PushDataFrame (v1.8.15 reorder bug).
-	if len(s.ingress) == 0 && s.inFlight.Load() == 0 && s.queuedBytes+dataLen <= muxClientStreamBufferLimit {
-		select {
-		case s.readChan <- frame:
-			s.queuedBytes += dataLen
-			if frame.data == nil {
-				s.readClosed.Store(true)
-			}
-			s.bufMu.Unlock()
-			return true
-		default:
-		}
+	if s.inFlight.Load() == 0 && s.tryDeliver(frame) {
+		s.bufMu.Unlock()
+		return true
 	}
 	// Fallback path: lazily allocate ingress channel and start deliveryLoop
 	// only when backpressure occurs (saves 32KB + 1 goroutine per stream).
@@ -3695,62 +3391,35 @@ func (s *MuxStream) deliveryLoop() {
 }
 
 func (s *MuxStream) PushDataFrame(frame muxDataFrame) bool {
-	dataLen := int64(len(frame.data))
 	var stall *time.Timer
 	for {
 		s.bufMu.Lock()
 		select {
 		case <-s.closed:
 			s.bufMu.Unlock()
-			if stall != nil {
-				stall.Stop()
-			}
 			return false
 		default:
 		}
-		if s.queuedBytes+dataLen <= muxClientStreamBufferLimit {
-			select {
-			case s.readChan <- frame:
-				s.queuedBytes += dataLen
-				if frame.data == nil {
-					s.readClosed.Store(true)
-				}
-				s.bufMu.Unlock()
-				if stall != nil {
-					stall.Stop()
-				}
-				return true
-			default:
-			}
-		}
+		ok := s.tryDeliver(frame)
 		s.bufMu.Unlock()
+		if ok {
+			return true
+		}
 		if stall == nil {
 			stall = time.NewTimer(muxPushStallTimeout)
-		} else {
-			if !stall.Stop() {
-				select {
-				case <-stall.C:
-				default:
-				}
-			}
-			stall.Reset(muxPushStallTimeout)
+			defer stall.Stop()
 		}
 		select {
 		case <-s.closed:
-			stall.Stop()
 			return false
 		case <-s.hasSpace:
-			continue
+			stall.Reset(muxPushStallTimeout)
 		case <-stall.C:
-			logWarn("[MUX] Stream %d receive backpressure timeout, resetting stream", s.id)
+			logWarn("[MUX] Stream %d receive backpressure timeout", s.id)
 			s.Reset()
 			return false
 		}
 	}
-}
-
-func (s *MuxStream) PushData(data []byte) bool {
-	return s.PushDataFrame(muxDataFrame{data: data})
 }
 
 func (s *MuxStream) consumedBytes(n int) {
@@ -3758,11 +3427,8 @@ func (s *MuxStream) consumedBytes(n int) {
 		return
 	}
 	s.bufMu.Lock()
-	s.queuedBytes -= int64(n)
-	if s.queuedBytes < 0 {
-		s.queuedBytes = 0
-	}
-	if s.queuedBytes < muxClientStreamBufferLimit {
+	s.queuedBytes = max(0, s.queuedBytes-int64(n))
+	if s.inFlight.Load() > 0 {
 		select {
 		case s.hasSpace <- struct{}{}:
 		default:
@@ -3771,155 +3437,18 @@ func (s *MuxStream) consumedBytes(n int) {
 	s.bufMu.Unlock()
 }
 
-func (s *MuxStream) QueuedBytes() int64 {
-	s.bufMu.Lock()
-	defer s.bufMu.Unlock()
-	return s.queuedBytes
-}
-
-func (s *MuxStream) Read(p []byte) (n int, err error) {
-	for {
-		s.readMu.Lock()
-		if s.readPos < len(s.readBuf) {
-			n = copy(p, s.readBuf[s.readPos:])
-			s.readPos += n
-			if s.readPos >= len(s.readBuf) {
-				s.curFrame.release()
-				s.readBuf = nil
-				s.readPos = 0
-			}
-			s.readMu.Unlock()
-			s.consumedBytes(n)
-			return n, nil
-		}
-		if s.eofSeen || (s.readClosed.Load() && len(s.readChan) == 0) {
-			s.readMu.Unlock()
-			return 0, io.EOF
-		}
-		s.readMu.Unlock()
-
-		select {
-		case <-s.closed:
-			s.readMu.Lock()
-			s.curFrame.release()
-			s.readBuf = nil
-			s.readPos = 0
-			s.readMu.Unlock()
-			if s.readClosed.Load() {
-				return 0, io.EOF
-			}
-			return 0, errors.New("stream closed")
-		case frame, ok := <-s.readChan:
-			select {
-			case <-s.closed:
-				frame.release()
-				s.readMu.Lock()
-				s.curFrame.release()
-				s.readBuf = nil
-				s.readPos = 0
-				s.readMu.Unlock()
-				if s.readClosed.Load() {
-					return 0, io.EOF
-				}
-				return 0, errors.New("stream closed")
-			default:
-			}
-			if !ok || frame.data == nil {
-				s.readMu.Lock()
-				s.curFrame.release()
-				s.readBuf = nil
-				s.readPos = 0
-				s.eofSeen = true
-				s.readMu.Unlock()
-				return 0, io.EOF
-			}
-			s.readMu.Lock()
-			s.curFrame = frame
-			s.readBuf = frame.data
-			s.readPos = 0
-			s.readMu.Unlock()
-		}
+// WINDOW refunds are batched up to half a window. Larger chunks may
+// stall after a short write. Before VERSION a pending TCP read can
+// straddle negotiation of the smallest possible receive window.
+func (g *creditGate) chunkSize() int {
+	w := g.window.Load()
+	if w == 0 {
+		return muxWindowMinKib * 512
 	}
-}
-
-// ReadFrame pops the next complete muxDataFrame without copying into an
-// intermediate buffer. The caller owns the returned frame and must call
-// frame.release() after writing.
-func (s *MuxStream) ReadFrame() (muxDataFrame, error) {
-	s.readMu.Lock()
-	if s.readPos < len(s.readBuf) {
-		rem := s.readBuf[s.readPos:]
-		f := muxDataFrame{data: rem, bPtr: s.curFrame.bPtr, pool: s.curFrame.pool}
-		s.curFrame = muxDataFrame{}
-		s.readBuf = nil
-		s.readPos = 0
-		s.readMu.Unlock()
-		s.consumedBytes(len(rem))
-		return f, nil
-	}
-	if s.eofSeen || (s.readClosed.Load() && len(s.readChan) == 0) {
-		s.readMu.Unlock()
-		return muxDataFrame{}, io.EOF
-	}
-	s.readMu.Unlock()
-	select {
-	case <-s.closed:
-		if s.readClosed.Load() {
-			return muxDataFrame{}, io.EOF
-		}
-		return muxDataFrame{}, errors.New("stream closed")
-	case frame, ok := <-s.readChan:
-		select {
-		case <-s.closed:
-			frame.release()
-			if s.readClosed.Load() {
-				return muxDataFrame{}, io.EOF
-			}
-			return muxDataFrame{}, errors.New("stream closed")
-		default:
-		}
-		if !ok || frame.data == nil {
-			s.readMu.Lock()
-			s.eofSeen = true
-			s.readMu.Unlock()
-			return muxDataFrame{}, io.EOF
-		}
-		s.consumedBytes(len(frame.data))
-		return frame, nil
-	}
-}
-
-func (s *MuxStream) Write(p []byte) (n int, err error) {
-	select {
-	case <-s.closed:
-		return 0, errors.New("stream closed")
-	default:
-	}
-	const maxChunkCap = maxMuxV2Chunk - aeadOverhead
-	total := len(p)
-	for len(p) > 0 {
-		chunk := len(p)
-		if chunk > maxChunkCap {
-			chunk = maxChunkCap
-		}
-		// W3 upload gate: bounded once the peer's VERSION arrived.
-		if !s.sendGate.Acquire(chunk, s.closed) {
-			return total - len(p), errors.New("stream closed")
-		}
-		if err := s.session.SendFrame(s.id, MuxCmdDATA, p[:chunk]); err != nil {
-			return total - len(p), err
-		}
-		p = p[chunk:]
-	}
-	return total, nil
+	return min(maxMuxV2Chunk, int(w/2))
 }
 
 func (s *MuxStream) cleanup() {
-	s.readMu.Lock()
-	s.curFrame.release()
-	s.readBuf = nil
-	s.readPos = 0
-	s.readMu.Unlock()
 	s.bufMu.Lock()
 	s.queuedBytes = 0
 	ing := s.ingress
@@ -3936,46 +3465,67 @@ func (s *MuxStream) cleanup() {
 	}
 }
 
-func (s *MuxStream) Close() error {
+func (s *MuxStream) Close()      { s.finish(MuxCmdFIN) }
+func (s *MuxStream) Reset()      { s.finish(MuxCmdRST) }
+func (s *MuxStream) ResetLocal() { s.finish(0) }
+
+func (s *MuxStream) finish(cmd byte) {
 	s.closeOnce.Do(func() {
 		close(s.closed)
 		s.sendGate.Close()
-		s.session.SendFrame(s.id, MuxCmdFIN, nil)
-		s.session.RemoveStream(s.id)
+		s.closeTargetConn()
+		session := s.session
+		switch cmd {
+		case MuxCmdFIN:
+			if !s.eofSent.Load() {
+				_ = session.SendFrame(s.id, cmd, nil)
+			}
+		case MuxCmdRST:
+			_ = session.SendFrame(s.id, cmd, nil)
+		default:
+			if session.writer != nil {
+				session.writer.dropStream(s.id)
+			}
+		}
+		session.streamsMu.Lock()
+		if session.streams[s.id] == s {
+			delete(session.streams, s.id)
+		}
+		session.streamsMu.Unlock()
+		if !session.server {
+			session.decrementActiveStreams()
+		}
 		s.cleanup()
-		if s.onClose != nil {
-			s.onClose()
-		}
-	})
-	return nil
-}
-
-func (s *MuxStream) Reset() {
-	s.resetWithRST(true)
-}
-
-func (s *MuxStream) ResetLocal() {
-	s.resetWithRST(false)
-}
-
-func (s *MuxStream) resetWithRST(sendRST bool) {
-	s.closeOnce.Do(func() {
-		close(s.closed)
-		s.sendGate.Close()
-		if sendRST {
-			s.session.SendFrame(s.id, MuxCmdRST, nil)
-		} else if ms, ok := s.session.(*MuxClientSession); ok && ms.writer != nil {
-			ms.writer.dropStream(s.id)
-		}
-		s.session.RemoveStream(s.id)
-		s.cleanup()
-		if s.onClose != nil {
-			s.onClose()
-		}
 	})
 }
 
-// MuxClientSession handles a single WebSocket tunnel carrying multiple MuxStreams.
+func (s *MuxStream) setTargetConn(conn net.Conn) bool {
+	s.targetMu.Lock()
+	defer s.targetMu.Unlock()
+	select {
+	case <-s.closed:
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return false
+	default:
+	}
+	if s.targetConn != nil {
+		_ = s.targetConn.Close()
+	}
+	s.targetConn = conn
+	return true
+}
+
+func (s *MuxStream) closeTargetConn() {
+	s.targetMu.Lock()
+	defer s.targetMu.Unlock()
+	if s.targetConn != nil {
+		_ = s.targetConn.Close()
+		s.targetConn = nil
+	}
+}
+
 type muxOutboundFrame struct {
 	bPtr       *[]byte
 	pool       *sync.Pool
@@ -3985,108 +3535,61 @@ type muxOutboundFrame struct {
 	ping       bool
 	pong       bool
 	pongData   []byte
-	// MUX routing identity for fair scheduling. streamID selects the
-	// per-stream queue; cmd selects the priority lane (everything except
-	// MuxCmdDATA is latency-sensitive control traffic).
-	streamID uint32
-	cmd      byte
+	streamID   uint32
+	cmd        byte
 }
 
-// muxStreamQueue is one stream's FIFO inside the fair writer, with a
-// deficit-round-robin byte credit.
+func (f *muxOutboundFrame) release() {
+	if f.bPtr != nil && f.pool != nil {
+		f.pool.Put(f.bPtr)
+	}
+	*f = muxOutboundFrame{}
+}
+
 type muxStreamQueue struct {
 	frames  []muxOutboundFrame
 	head    int
 	deficit int
 }
 
-// muxOutboundWriter serializes frames from all streams of one MUX session
-// onto a single WebSocket connection with per-stream fairness.
-//
-// The previous design drained a single FIFO channel: one bulk stream could
-// bury interactive streams behind megabytes of queued data (a stalled video
-// that only recovers on refresh). This design keeps one FIFO per stream
-// plus a priority lane, scheduled as:
-//
-//  1. priority lane first: ping + SYN/FIN/RST control frames;
-//  2. deficit round robin across streams (64KB quantum each) for DATA.
-//
-// enqueue() blocks when the total queued backlog reaches
-// muxOutboundQueueDepth, preserving the old backpressure contract.
-// Locks are never held across network IO.
+// One writer owns the WebSocket. Producers share a bounded set of DATA
+// queues. Control frames bypass that limit so WINDOW can always make progress.
 type muxOutboundWriter struct {
-	conn        net.Conn
-	prng        *maskPRNG
-	crypto      *Crypto
-	masked      bool
-	mu          sync.Mutex
-	cond        *sync.Cond
-	streams     map[uint32]*muxStreamQueue
-	freeQueues  []*muxStreamQueue
-	rotation    []uint32
-	pos         int
-	priority    []muxOutboundFrame
-	total       int
-	waiters     int
-	loopWaiting bool
-	closed      bool
-	done        chan struct{}
-	closeMu     sync.Once
-	// writeTimeout bounds each egress write; 0 disables (test fixtures).
-	// lastWriteSet is only touched by the loop goroutine.
+	conn         net.Conn
+	prng         *maskPRNG
+	crypto       *Crypto
+	masked       bool
+	mu           sync.Mutex
+	cond         *sync.Cond
+	streams      map[uint32]*muxStreamQueue
+	freeQueues   []*muxStreamQueue
+	rotation     []uint32
+	pos          int
+	priority     []muxOutboundFrame
+	total        int
+	waiters      int
+	loopWaiting  bool
+	closed       bool
+	done         chan struct{}
+	queuedFrames atomic.Int64 // lock-free congestion score for session selection
 	writeTimeout time.Duration
-	lastWriteSet time.Time
-	// scratch is the loop goroutine's writev batch buffer (Phase 4).
-	scratch []muxOutboundFrame
-	// scratchBufs is the loop goroutine's reused net.Buffers slice (zero heap alloc).
-	scratchBufs net.Buffers
-	// coalesceBuf merges multi-frame batches into a single TLS record when conn is *tls.Conn.
-	coalesceBuf []byte
-	isTLS       bool
-	// queuedFrames tracks total queued frames atomically for lock-free congestion scoring.
-	queuedFrames atomic.Int64
-	// batchMax caps the writev drain (1 = single-frame fast link, up to
-	// muxWritevMaxFrames on weak-net); set once from the handshake
-	// classification before loop() starts, read-only afterwards.
-	batchMax int
+	batchMax     int
+	queueDepth   int
+	isTLS        bool
+	scratchBufs  net.Buffers
+	coalesceBuf  []byte
 }
 
 const (
-	// Total queued frames across all streams + priority lane. Raised from
-	// the old FIFO depth of 8: fairness now protects interactive streams,
-	// so bulk streams may use deeper backlog (~4MB worst case at 64KB).
-	muxOutboundQueueDepth = 128
-	// Per-stream byte credit added each deficit round.
-	// Set to 128 KiB (131,072 B, aligned with RushWay DRR_QUANTUM) because
-	// maxMuxV2Chunk (129,600 B) + 7 B MUX + 28 B AEAD = 129,635 B <= 131,072 B,
-	// dispatching 1 full Jumbo frame per round with minimal (1.1%) residual deficit.
-	muxDRRQuantum = 128 * 1024
-	// Cap accumulated credit so a long-idle stream cannot hog the link.
-	// Must be >= maxMuxPayloadV2 + MuxHeaderLen + aeadOverhead (524,323 B)
-	// so a max-size MUX v2 frame can always be dispatched by nextDataLocked.
-	muxDRRMaxDeficit = maxMuxPayloadV2 + MuxHeaderLen + aeadOverhead
-	// Phase 4 writev: coalesce scheduled frames per egress syscall.
-	// Adaptive cap by handshake classification: loopback/low-RTT links
-	// regress -3~12% c32 throughput with multi-frame batches (writev burst
-	// serializes send/recv on the same host), while weak-net (40ms) gains
-	// up to +21% c32 up. The mux handshake duration (~2-3 RTT) classifies
-	// the link once per session: slow -> batch up to muxWritevMaxFrames,
-	// fast -> single-frame writes. No per-write state (write-duration EMA
-	// proved unusable: loopback backpressure blocks writes too).
-	muxWritevMaxFrames = 16
-	muxWritevMaxBytes  = 512 * 1024
-	// Handshake durations above this classify the link as weak-net
-	// (RTT-bound) -> enable writev batching; at/below -> single-frame.
-	// Loopback/LAN setups measure <10ms, 40ms netem ~80-120ms.
+	muxOutboundQueueDepth  = 128
+	muxFastQueueDepth      = 24
+	muxDRRQuantum          = 128 * 1024
+	muxDRRMaxDeficit       = maxMuxPayloadV2 + MuxHeaderLen + aeadOverhead
+	muxWritevMaxFrames     = 16
+	muxWritevMaxBytes      = 512 * 1024
 	muxWritevSlowLinkSetup = 30 * time.Millisecond
 )
 
-func newMuxOutboundWriter(conn net.Conn, prng *maskPRNG, crypto *Crypto, masked bool, writeTimeout time.Duration) *muxOutboundWriter {
-	return newMuxOutboundWriterBatched(conn, prng, crypto, masked, writeTimeout, muxWritevMaxFrames)
-}
-
-// newMuxOutboundWriterBatched is newMuxOutboundWriter with an explicit
-// writev batch cap chosen by the caller's handshake classification.
 func newMuxOutboundWriterBatched(conn net.Conn, prng *maskPRNG, crypto *Crypto, masked bool, writeTimeout time.Duration, batchMax int) *muxOutboundWriter {
 	_, isTLS := conn.(*tls.Conn)
 	w := &muxOutboundWriter{
@@ -4100,19 +3603,22 @@ func newMuxOutboundWriterBatched(conn net.Conn, prng *maskPRNG, crypto *Crypto, 
 		priority:     make([]muxOutboundFrame, 0, 16),
 		done:         make(chan struct{}),
 		writeTimeout: writeTimeout,
-		batchMax:     batchMax,
-		scratch:      make([]muxOutboundFrame, 0, muxWritevMaxFrames),
-		scratchBufs:  make(net.Buffers, 0, muxWritevMaxFrames),
+		batchMax:     min(max(batchMax, 1), muxWritevMaxFrames),
+		queueDepth:   muxFastQueueDepth,
 		isTLS:        isTLS,
+	}
+	if w.batchMax > 1 {
+		// Batched links need room for several writev calls. A fast link
+		// drains one frame at a time and can keep a shorter backlog.
+		w.queueDepth = muxOutboundQueueDepth
+		w.scratchBufs = make(net.Buffers, 0, w.batchMax)
 	}
 	w.cond = sync.NewCond(&w.mu)
 	go w.loop()
 	return w
 }
 
-// writevBatchFor maps a mux handshake duration (~2-3 RTT) to the egress
-// writev batch cap: weak-net (slow setup) batches, fast links stay
-// single-frame.
+// On low-RTT links a single write avoids the latency of a burst of frames.
 func writevBatchFor(setupDur time.Duration) int {
 	if setupDur > muxWritevSlowLinkSetup {
 		return muxWritevMaxFrames
@@ -4120,19 +3626,11 @@ func writevBatchFor(setupDur time.Duration) int {
 	return 1
 }
 
-func (w *muxOutboundWriter) releaseFrame(f muxOutboundFrame) {
-	if f.bPtr != nil && f.pool != nil {
-		f.pool.Put(f.bPtr)
+func (w *muxOutboundWriter) encodeFrame(f muxOutboundFrame) ([]byte, error) {
+	if f.bPtr == nil {
+		return nil, errors.New("invalid mux outbound frame")
 	}
-}
-
-// frameWireLen is the on-wire MUX cost of a queued frame (header included),
-// used for deficit accounting.
-func frameWireLen(f muxOutboundFrame) int {
-	if f.payloadLen > 0 {
-		return f.payloadLen
-	}
-	return MuxHeaderLen
+	return encodeWSFrame(*f.bPtr, f.payloadOff, f.payloadLen, f.opcode, w.masked, w.prng, w.crypto.xorOnly())
 }
 
 func (w *muxOutboundWriter) writeFrame(f muxOutboundFrame) error {
@@ -4142,308 +3640,228 @@ func (w *muxOutboundWriter) writeFrame(f muxOutboundFrame) error {
 	if f.pong {
 		return writeWSFrame(w.conn, f.pongData, 0xA, w.masked)
 	}
-	slice, err := w.encodeFrame(f)
+	b, err := w.encodeFrame(f)
 	if err != nil {
 		return err
 	}
-	_, err = w.conn.Write(slice)
+	_, err = w.conn.Write(b)
 	return err
 }
 
-// encodeFrame renders a data frame (header + mask + cipher) in place inside
-// its pooled buffer and returns the wire slice. No copy, no syscall. In
-// AEAD mode the payload was already sealed at enqueue time, so crypto is
-// dropped here (mask-only/header-only encode).
-func (w *muxOutboundWriter) encodeFrame(f muxOutboundFrame) ([]byte, error) {
-	if f.bPtr == nil || f.pool == nil {
-		return nil, errors.New("invalid mux outbound frame")
-	}
-	if w.masked {
-		return encodeMuxFrameFused(*f.bPtr, f.payloadOff, f.payloadLen, f.opcode, w.prng, w.crypto.xorOnly())
-	}
-	return encodeMuxFrameUnmasked(*f.bPtr, f.payloadOff, f.payloadLen, f.opcode, w.crypto.xorOnly())
-}
-
-// dropAllLocked releases every queued frame and resets scheduling state.
-// Caller must hold w.mu.
-func (w *muxOutboundWriter) dropAllLocked() {
-	for i := range w.priority {
-		w.releaseFrame(w.priority[i])
-		w.priority[i] = muxOutboundFrame{}
-	}
-	w.priority = w.priority[:0]
-	for _, q := range w.streams {
-		for i := q.head; i < len(q.frames); i++ {
-			w.releaseFrame(q.frames[i])
-			q.frames[i] = muxOutboundFrame{}
-		}
-		q.frames = q.frames[:0]
-		q.head = 0
-		q.deficit = 0
-	}
-	w.streams = make(map[uint32]*muxStreamQueue)
-	w.rotation = w.rotation[:0]
-	w.pos = 0
-	w.total = 0
-	w.queuedFrames.Store(0)
-}
-
-// removeLocked deletes one stream's queue. Caller must hold w.mu; it
-// returns the doomed frames for release AFTER unlock to keep the critical
-// section free of foreign calls.
-func (w *muxOutboundWriter) removeLocked(id uint32) []muxOutboundFrame {
-	q := w.streams[id]
-	if q == nil {
+func (w *muxOutboundWriter) flushBatch() error {
+	bufs := w.scratchBufs
+	if len(bufs) == 0 {
 		return nil
 	}
-	doomed := q.frames[q.head:]
-	delete(w.streams, id)
-	for i, sid := range w.rotation {
-		if sid == id {
-			copy(w.rotation[i:], w.rotation[i+1:])
-			w.rotation = w.rotation[:len(w.rotation)-1]
-			if w.pos > i {
-				w.pos--
-			}
-			break
+	var err error
+	switch {
+	case len(bufs) == 1:
+		_, err = w.conn.Write(bufs[0])
+	case w.isTLS:
+		total := 0
+		for _, b := range bufs {
+			total += len(b)
 		}
+		if cap(w.coalesceBuf) < total {
+			w.coalesceBuf = make([]byte, total)
+		}
+		out := w.coalesceBuf[:0]
+		for _, b := range bufs {
+			out = append(out, b...)
+		}
+		_, err = w.conn.Write(out)
+	default:
+		// WriteTo advances the receiver. Restore its original backing array
+		// so subsequent batches can append without allocating again.
+		_, err = w.scratchBufs.WriteTo(w.conn)
 	}
-	if w.pos >= len(w.rotation) {
-		w.pos = 0
-	}
-	return doomed
+	clear(bufs)
+	w.scratchBufs = bufs[:0]
+	return err
 }
 
-func (w *muxOutboundWriter) loop() {
-	defer close(w.done)
-	for {
-		f, ok := w.next()
-		if !ok {
-			return
-		}
-		// Phase 4: coalesce already-queued frames into one writev syscall.
-		// tryNext never blocks, so batching adds no latency for idle links;
-		// DRR fairness and frame order are unchanged (popLocked sequence).
-		batch := append(w.scratch[:0], f)
-		batchBytes := frameWireLen(f) + MuxHeaderLen + 14
-		for len(batch) < w.batchMax && batchBytes < muxWritevMaxBytes {
-			f2, ok2 := w.tryNext()
-			if !ok2 {
-				break
-			}
-			batch = append(batch, f2)
-			batchBytes += frameWireLen(f2) + MuxHeaderLen + 14
-		}
-		w.scratch = batch
-		refreshWriteDeadline(w.conn, w.writeTimeout, &w.lastWriteSet)
-		err := w.writeBatch(batch)
-		for i := range batch {
-			w.releaseFrame(batch[i])
-			batch[i] = muxOutboundFrame{}
-		}
-		if err != nil {
-			w.mu.Lock()
-			w.closed = true
-			w.dropAllLocked()
-			w.cond.Broadcast()
-			w.mu.Unlock()
-			_ = w.conn.Close()
-			return
-		}
-	}
-}
-
-// writeBatch sends one or more already-scheduled frames as a single
-// net.Buffers.WriteTo (one writev syscall for TCP). Ping frames keep their
-// existing encode path and flush the accumulator first.
 func (w *muxOutboundWriter) writeBatch(batch []muxOutboundFrame) error {
 	if len(batch) == 1 {
 		return w.writeFrame(batch[0])
 	}
-	w.scratchBufs = w.scratchBufs[:0]
-	for i := range batch {
-		f := batch[i]
+	for _, f := range batch {
 		if f.ping || f.pong {
-			if len(w.scratchBufs) > 0 {
-				if _, err := w.scratchBufs.WriteTo(w.conn); err != nil {
-					return err
-				}
-				w.scratchBufs = w.scratchBufs[:0]
+			if err := w.flushBatch(); err != nil {
+				return err
 			}
 			if err := w.writeFrame(f); err != nil {
 				return err
 			}
 			continue
 		}
-		slice, err := w.encodeFrame(f)
+		b, err := w.encodeFrame(f)
 		if err != nil {
+			clear(w.scratchBufs)
+			w.scratchBufs = w.scratchBufs[:0]
 			return err
 		}
-		w.scratchBufs = append(w.scratchBufs, slice)
+		w.scratchBufs = append(w.scratchBufs, b)
 	}
-	if len(w.scratchBufs) == 0 {
-		return nil
-	}
-	if w.isTLS && len(w.scratchBufs) > 1 {
-		totalBytes := 0
-		for _, s := range w.scratchBufs {
-			totalBytes += len(s)
-		}
-		if cap(w.coalesceBuf) < totalBytes {
-			w.coalesceBuf = make([]byte, totalBytes)
-		}
-		out := w.coalesceBuf[:totalBytes]
-		off := 0
-		for _, s := range w.scratchBufs {
-			off += copy(out[off:], s)
-		}
-		w.scratchBufs = w.scratchBufs[:0]
-		_, err := w.conn.Write(out)
-		return err
-	}
-	_, err := w.scratchBufs.WriteTo(w.conn)
-	return err
+	return w.flushBatch()
 }
 
-// next pops the next frame to send: priority lane first, then deficit
-// round robin. Never holds the lock across network IO.
-func (w *muxOutboundWriter) next() (muxOutboundFrame, bool) {
-	var empty muxOutboundFrame
+func (w *muxOutboundWriter) loop() {
+	defer close(w.done)
+	var lastWriteSet time.Time
+	var scratch [muxWritevMaxFrames]muxOutboundFrame
+	for {
+		batch := w.nextBatch(scratch[:0])
+		if len(batch) == 0 {
+			return
+		}
+		// A one-way transfer may not receive a WINDOW before ConnTimeout.
+		// Only the writer sets write deadlines, so a blocked write stays bounded.
+		if w.writeTimeout > 0 && deadlineThrottle(&lastWriteSet) {
+			deadline := lastWriteSet.Add(w.writeTimeout)
+			if batch[0].ping {
+				// Our own keepalive cannot prove the peer is still alive.
+				_ = w.conn.SetWriteDeadline(deadline)
+			} else {
+				_ = w.conn.SetDeadline(deadline)
+			}
+		}
+		err := w.writeBatch(batch)
+		for i := range batch {
+			batch[i].release()
+		}
+		if err != nil {
+			w.stop()
+			_ = w.conn.Close()
+			return
+		}
+	}
+}
+
+// Wait only for the first frame. Drain the ready batch under a single lock
+// and return ownership to the writer before encoding or doing any I/O.
+func (w *muxOutboundWriter) nextBatch(batch []muxOutboundFrame) []muxOutboundFrame {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for {
-		if f, ok := w.popLocked(); ok {
-			return f, true
-		}
-		if w.closed {
-			return empty, false
-		}
+	for w.total == 0 && !w.closed {
 		w.loopWaiting = true
 		w.cond.Wait()
 		w.loopWaiting = false
 	}
-}
-
-// tryNext pops a ready frame without blocking (writev batch drain).
-func (w *muxOutboundWriter) tryNext() (muxOutboundFrame, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.popLocked()
-}
-
-// popLocked serves one ready frame. Caller must hold w.mu.
-func (w *muxOutboundWriter) popLocked() (muxOutboundFrame, bool) {
-	var empty muxOutboundFrame
-	// Scan priority queue to find the first unblocked control frame.
-	// Only stream-CLOSING controls (FIN/RST) yield while their own
-	// stream still has pending DATA frames — else the peer closes
-	// early and drops the tail. SYN never yields: it creates the
-	// peer-side stream, so yielding it makes the peer drop its own
-	// DATA as unknown-stream (caught live on the RushWay side: full
-	// flows vanishing under burst with zero error logs).
-	// Frames for other streams (or pings) are never head-of-line blocked.
-	for i := 0; i < len(w.priority); i++ {
-		f := w.priority[i]
-		blocked := false
-		if !f.ping && !f.pong && f.streamID != 0 && (f.cmd == MuxCmdFIN || f.cmd == MuxCmdRST) {
-			if q := w.streams[f.streamID]; q != nil && q.head < len(q.frames) {
-				blocked = true
-			}
+	if w.closed {
+		return nil
+	}
+	size := 0
+	for {
+		f := w.popLocked()
+		batch = append(batch, f)
+		w.total--
+		if w.total == 0 || len(batch) >= w.batchMax {
+			break
 		}
-		if !blocked {
-			if i == 0 && len(w.priority) == 1 {
-				w.priority[0] = muxOutboundFrame{}
-				w.priority = w.priority[:0]
-			} else {
-				copy(w.priority[i:], w.priority[i+1:])
-				w.priority[len(w.priority)-1] = muxOutboundFrame{}
-				w.priority = w.priority[:len(w.priority)-1]
-			}
-			w.total--
-			w.queuedFrames.Store(int64(w.total))
-			if w.waiters > 0 {
-				w.cond.Signal()
-			}
-			return f, true
+		size += f.payloadLen + 14 // MUX header is already in payloadLen.
+		if size >= muxWritevMaxBytes {
+			break
 		}
 	}
-	if f, ok := w.nextDataLocked(); ok {
-		w.total--
-		w.queuedFrames.Store(int64(w.total))
-		if w.waiters > 0 {
-			w.cond.Signal()
+	w.queuedFrames.Store(int64(w.total))
+	for range min(len(batch), w.waiters) {
+		w.cond.Signal()
+	}
+	return batch
+}
+
+// SYN must precede its DATA. FIN and RST must wait for their own DATA,
+// while controls for other streams are free to pass.
+func (w *muxOutboundWriter) popLocked() muxOutboundFrame {
+	for i, f := range w.priority {
+		if (f.cmd == MuxCmdFIN || f.cmd == MuxCmdRST) && w.streams[f.streamID] != nil {
+			continue
+		}
+		copy(w.priority[i:], w.priority[i+1:])
+		last := len(w.priority) - 1
+		w.priority[last] = muxOutboundFrame{}
+		w.priority = w.priority[:last]
+		return f
+	}
+	f, _ := w.nextDataLocked()
+	return f
+}
+
+func (w *muxOutboundWriter) removeAtLocked(i int) {
+	delete(w.streams, w.rotation[i])
+	copy(w.rotation[i:], w.rotation[i+1:])
+	w.rotation = w.rotation[:len(w.rotation)-1]
+	if i < w.pos {
+		w.pos--
+	}
+	if w.pos >= len(w.rotation) {
+		w.pos = 0
+	}
+}
+
+// Each nonempty stream gets one quantum per visit. When its queue drains,
+// its successor moves into the same slot and must not be skipped.
+func (w *muxOutboundWriter) nextDataLocked() (muxOutboundFrame, bool) {
+	for len(w.rotation) > 0 {
+		if w.pos >= len(w.rotation) {
+			w.pos = 0
+		}
+		q := w.streams[w.rotation[w.pos]]
+		f := q.frames[q.head]
+		q.deficit = min(q.deficit+muxDRRQuantum, muxDRRMaxDeficit)
+		if f.payloadLen > q.deficit {
+			w.pos++
+			continue
+		}
+		q.frames[q.head] = muxOutboundFrame{}
+		q.head++
+		if q.head == len(q.frames) {
+			w.removeAtLocked(w.pos)
+			q.frames = q.frames[:0]
+			q.head, q.deficit = 0, 0
+			w.freeQueues = append(w.freeQueues, q)
+		} else {
+			q.deficit -= f.payloadLen
+			w.pos++
 		}
 		return f, true
 	}
-	return empty, false
-}
-
-// nextDataLocked serves one frame by deficit round robin. Caller must hold w.mu.
-func (w *muxOutboundWriter) nextDataLocked() (muxOutboundFrame, bool) {
-	var empty muxOutboundFrame
-	if len(w.rotation) == 0 {
-		return empty, false
-	}
-	for {
-		hasFrames := false
-		start := w.pos % len(w.rotation)
-		for k := 0; k < len(w.rotation); k++ {
-			idx := (start + k) % len(w.rotation)
-			id := w.rotation[idx]
-			q := w.streams[id]
-			if q == nil || q.head >= len(q.frames) {
-				continue
-			}
-			hasFrames = true
-			q.deficit += muxDRRQuantum
-			if q.deficit > muxDRRMaxDeficit {
-				q.deficit = muxDRRMaxDeficit
-			}
-			head := q.frames[q.head]
-			if frameWireLen(head) > q.deficit {
-				continue
-			}
-			q.frames[q.head] = muxOutboundFrame{}
-			q.head++
-			q.deficit -= frameWireLen(head)
-			if q.head >= len(q.frames) {
-				q.frames = q.frames[:0]
-				q.head = 0
-				q.deficit = 0
-				delete(w.streams, id)
-				copy(w.rotation[idx:], w.rotation[idx+1:])
-				w.rotation = w.rotation[:len(w.rotation)-1]
-				w.freeQueues = append(w.freeQueues, q)
-			}
-			// Advance PAST the served stream so the next round starts with
-			// its successor (strict rotation; idx would stick to one bulk
-			// stream otherwise).
-			w.pos = idx + 1
-			return head, true
-		}
-		if !hasFrames {
-			return empty, false
-		}
-	}
+	return muxOutboundFrame{}, false
 }
 
 func (w *muxOutboundWriter) enqueue(f muxOutboundFrame) bool {
-	isPriority := f.ping || f.pong || (f.cmd != 0 && f.cmd != MuxCmdDATA)
-	w.mu.Lock()
-	if !isPriority {
-		for w.total >= muxOutboundQueueDepth && !w.closed {
-			w.waiters++
-			w.cond.Wait()
-			w.waiters--
-		}
+	if !f.ping && !f.pong && (f.cmd == 0 || f.cmd == MuxCmdDATA) {
+		return w.enqueueData(f, nil)
 	}
+	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.enqueueLocked(f, isPriority)
+	return w.enqueueLocked(f, true)
+}
+
+// A reset closes the stream before dropping its queue. Recheck under the
+// writer lock after every wait so a blocked producer cannot recreate it.
+func (w *muxOutboundWriter) enqueueData(f muxOutboundFrame, closed <-chan struct{}) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for {
+		select {
+		case <-closed:
+			f.release()
+			return false
+		default:
+		}
+		if w.closed || w.total < w.queueDepth {
+			return w.enqueueLocked(f, false)
+		}
+		w.waiters++
+		w.cond.Wait()
+		w.waiters--
+	}
 }
 
 func (w *muxOutboundWriter) enqueueLocked(f muxOutboundFrame, isPriority bool) bool {
 	if w.closed {
-		w.releaseFrame(f)
+		f.release()
 		return false
 	}
 	if isPriority {
@@ -4456,17 +3874,15 @@ func (w *muxOutboundWriter) enqueueLocked(f muxOutboundFrame, isPriority bool) b
 				w.freeQueues[n-1] = nil
 				w.freeQueues = w.freeQueues[:n-1]
 			} else {
-				q = &muxStreamQueue{
-					frames: make([]muxOutboundFrame, 0, 16),
-				}
+				q = &muxStreamQueue{frames: make([]muxOutboundFrame, 0, 16)}
 			}
 			w.streams[f.streamID] = q
 			w.rotation = append(w.rotation, f.streamID)
-		} else if q.head > 0 && len(q.frames) == cap(q.frames) {
+		} else if len(q.frames) == cap(q.frames) && q.head*2 >= len(q.frames) {
+			// Compact only after half the storage has been consumed. A
+			// saturated queue otherwise shifts every frame on each push.
 			n := copy(q.frames, q.frames[q.head:])
-			for i := n; i < len(q.frames); i++ {
-				q.frames[i] = muxOutboundFrame{}
-			}
+			clear(q.frames[n:])
 			q.frames = q.frames[:n]
 			q.head = 0
 		}
@@ -4488,42 +3904,64 @@ func (w *muxOutboundWriter) enqueuePing() bool {
 	return w.enqueue(muxOutboundFrame{ping: true})
 }
 
-// muxPongAdapter intercepts raw Pong frames produced by readWSFrameIntoFused
-// when a Ping control frame arrives, and routes them safely through muxOutboundWriter
-// instead of calling wsConn.Write concurrently from the read goroutine.
-// Write implements io.Writer on muxOutboundWriter as a safety fallback.
+// The WebSocket reader recognizes this writer and queues Pong explicitly.
 func (w *muxOutboundWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// dropStream discards a dead stream's queued frames so they neither block
-// the rotation nor leak pool buffers.
+// Wake blocked producers even if the reset stream had no queued frames.
 func (w *muxOutboundWriter) dropStream(id uint32) {
 	w.mu.Lock()
-	doomed := w.removeLocked(id)
-	w.total -= len(doomed)
-	w.queuedFrames.Store(int64(w.total))
+	var doomed []muxOutboundFrame
+	if q := w.streams[id]; q != nil {
+		doomed = q.frames[q.head:]
+		for i, sid := range w.rotation {
+			if sid == id {
+				w.removeAtLocked(i)
+				break
+			}
+		}
+		w.total -= len(doomed)
+		w.queuedFrames.Store(int64(w.total))
+	}
 	if w.waiters > 0 {
 		w.cond.Broadcast()
 	}
 	w.mu.Unlock()
-	for _, f := range doomed {
-		w.releaseFrame(f)
+	for i := range doomed {
+		doomed[i].release()
 	}
 }
 
+func (w *muxOutboundWriter) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.closed = true
+	for i := range w.priority {
+		w.priority[i].release()
+	}
+	for _, q := range w.streams {
+		for i := q.head; i < len(q.frames); i++ {
+			q.frames[i].release()
+		}
+	}
+	w.priority, w.streams, w.rotation, w.freeQueues = nil, nil, nil, nil
+	w.total = 0
+	w.queuedFrames.Store(0)
+	w.cond.Broadcast()
+}
+
 func (w *muxOutboundWriter) close() {
-	w.closeMu.Do(func() {
-		w.mu.Lock()
-		w.closed = true
-		w.dropAllLocked()
-		w.cond.Broadcast()
-		w.mu.Unlock()
-	})
+	w.stop()
 	<-w.done
 }
 
-type MuxClientSession struct {
+// Both roles use identical framing, flow control and stream lifetimes.
+type muxSession struct {
+	server        bool
 	wsConn        net.Conn
 	br            *bufio.Reader
 	wsTCPConn     *net.TCPConn
@@ -4540,26 +3978,7 @@ type MuxClientSession struct {
 	peerWindow atomic.Int64
 }
 
-func (s *MuxClientSession) maxDataChunkLen(bufLen int) int {
-	const payloadStart = 14 + MuxHeaderLen
-	limit := bufLen - payloadStart
-	if s.cfg != nil && s.cfg.Crypto != nil && !s.cfg.Crypto.isXOR() {
-		limit -= aeadOverhead
-	}
-	maxChunk := maxMuxV2Chunk
-	if s.cfg != nil && s.cfg.Crypto != nil && !s.cfg.Crypto.isXOR() && maxChunk > maxMuxPayloadV2-aeadOverhead {
-		maxChunk = maxMuxPayloadV2 - aeadOverhead
-	}
-	if limit > maxChunk {
-		limit = maxChunk
-	}
-	if limit < 1 {
-		limit = 1
-	}
-	return limit
-}
-
-func (s *MuxClientSession) ActiveStreams() int64 {
+func (s *muxSession) ActiveStreams() int64 {
 	cnt := s.activeStreams.Load()
 	if cnt < 0 {
 		return 0
@@ -4567,7 +3986,7 @@ func (s *MuxClientSession) ActiveStreams() int64 {
 	return cnt
 }
 
-func (s *MuxClientSession) QueuedFrames() int64 {
+func (s *muxSession) QueuedFrames() int64 {
 	if s.writer == nil {
 		return 0
 	}
@@ -4578,7 +3997,7 @@ func (s *MuxClientSession) QueuedFrames() int64 {
 	return q
 }
 
-func (s *MuxClientSession) decrementActiveStreams() {
+func (s *muxSession) decrementActiveStreams() {
 	for {
 		cur := s.activeStreams.Load()
 		if cur <= 0 {
@@ -4591,31 +4010,25 @@ func (s *MuxClientSession) decrementActiveStreams() {
 	}
 }
 
-func newMuxClientSession(wsConn net.Conn, br *bufio.Reader, wsTCPConn *net.TCPConn, cfg *Config, setupDur time.Duration) *MuxClientSession {
-	prng := maskPool.Get().(*maskPRNG)
-	s := &MuxClientSession{wsConn: wsConn, br: br, wsTCPConn: wsTCPConn, cfg: cfg, streams: make(map[uint32]*MuxStream), closed: make(chan struct{}), prng: prng}
-	s.writer = newMuxOutboundWriterBatched(wsConn, prng, cfg.Crypto, true, time.Duration(cfg.ConnTimeout)*time.Second, writevBatchFor(setupDur))
-	// W3 / MUX v2 version negotiation: advertise our version + initial receive
-	// window right after the session handshake. Old servers skip the
-	// unknown command; new servers answer with their own VERSION.
-	win16 := muxInitialWindowKib
-	if win16 > 65535 {
-		win16 = 65535
+func newMuxSession(wsConn net.Conn, br *bufio.Reader, wsTCPConn *net.TCPConn, cfg *Config, setupDur time.Duration, server bool) *muxSession {
+	s := &muxSession{server: server, wsConn: wsConn, br: br, wsTCPConn: wsTCPConn, cfg: cfg, streams: make(map[uint32]*MuxStream), closed: make(chan struct{})}
+	if !server {
+		s.prng = maskPool.Get().(*maskPRNG)
 	}
+	s.writer = newMuxOutboundWriterBatched(wsConn, s.prng, cfg.Crypto, !server, time.Duration(cfg.ConnTimeout)*time.Second, writevBatchFor(setupDur))
+	win16 := min(muxInitialWindowKib, 65535)
 	s.SendFrame(0, MuxCmdVERSION, []byte{muxProtoVersion, byte(win16 >> 8), byte(win16 & 0xff)})
 	if muxInitialWindowKib > 65535 {
 		var wb [4]byte
 		binary.BigEndian.PutUint32(wb[:], uint32(muxInitialWindowKib))
 		s.SendFrame(0, MuxCmdWINDOW, wb[:])
 	}
-	go s.readLoop()
-	go s.heartbeatLoop()
 	return s
 }
 
 // applyPeerVersion records the peer's advertised window (first VERSION
 // wins) and retroactively enables bounded sends on every live stream.
-func (s *MuxClientSession) applyPeerVersion(payload []byte) {
+func (s *muxSession) applyPeerVersion(payload []byte) {
 	if len(payload) != 3 || payload[0] < 1 || s.peerWindow.Load() != 0 {
 		return
 	}
@@ -4630,12 +4043,12 @@ func (s *MuxClientSession) applyPeerVersion(payload []byte) {
 		st.sendGate.Enable(window)
 	}
 	s.streamsMu.RUnlock()
-	logDebug("[CLIENT-MUX] peer VERSION v%d received; send window enabled (kib=%d)", payload[0], kib)
+	logDebug("[MUX] peer VERSION v%d, send window %d KiB", payload[0], kib)
 }
 
 // applyWindow refunds upload credit for one stream, or expands the session
 // window when streamID == 0 (MUX v2 32-bit KiB window extension).
-func (s *MuxClientSession) applyWindow(streamID uint32, payload []byte) {
+func (s *muxSession) applyWindow(streamID uint32, payload []byte) {
 	if len(payload) != 4 {
 		return
 	}
@@ -4643,14 +4056,14 @@ func (s *MuxClientSession) applyWindow(streamID uint32, payload []byte) {
 	if streamID == 0 {
 		if val >= muxWindowMinKib && val <= maxMuxV2WindowKiB {
 			newWin := int64(val) * 1024
-			oldWin := s.peerWindow.Swap(newWin)
-			if newWin > oldWin {
+			if newWin > s.peerWindow.Load() {
+				s.peerWindow.Store(newWin)
 				s.streamsMu.RLock()
 				for _, st := range s.streams {
 					st.sendGate.UpgradeWindow(newWin)
 				}
 				s.streamsMu.RUnlock()
-				logDebug("[CLIENT-MUX] peer 32-bit WINDOW extension applied (kib=%d)", val)
+				logDebug("[MUX] peer window expanded to %d KiB", val)
 			}
 		}
 		return
@@ -4670,7 +4083,7 @@ func (s *MuxClientSession) applyWindow(streamID uint32, payload []byte) {
 // var so tests can shorten it.
 var muxHeartbeatInterval = 25 * time.Second
 
-func (s *MuxClientSession) heartbeatLoop() {
+func (s *muxSession) heartbeatLoop() {
 	ticker := time.NewTicker(muxHeartbeatInterval)
 	defer ticker.Stop()
 	for {
@@ -4693,7 +4106,7 @@ func (s *MuxClientSession) heartbeatLoop() {
 	}
 }
 
-func (s *MuxClientSession) IsAlive() bool {
+func (s *muxSession) IsAlive() bool {
 	select {
 	case <-s.closed:
 		return false
@@ -4702,7 +4115,7 @@ func (s *MuxClientSession) IsAlive() bool {
 	}
 }
 
-func (s *MuxClientSession) Close() {
+func (s *muxSession) Close() {
 	s.closeOnce.Do(func() {
 		close(s.closed)
 		if s.wsConn != nil {
@@ -4728,20 +4141,14 @@ func (s *MuxClientSession) Close() {
 	})
 }
 
-func (s *MuxClientSession) RemoveStream(streamID uint32) {
-	s.streamsMu.Lock()
-	delete(s.streams, streamID)
-	s.streamsMu.Unlock()
-}
-
-func (s *MuxClientSession) SendFrame(streamID uint32, cmd byte, payload []byte) error {
+func (s *muxSession) SendFrame(streamID uint32, cmd byte, payload []byte) error {
 	select {
 	case <-s.closed:
 		return errors.New("mux session closed")
 	default:
 	}
-	if s.wsConn == nil || s.cfg == nil || s.cfg.BufPool == nil || s.writer == nil {
-		return nil
+	if s.writer == nil {
+		return errors.New("mux session has no writer")
 	}
 	if cmd == MuxCmdRST {
 		s.writer.dropStream(streamID)
@@ -4752,95 +4159,46 @@ func (s *MuxClientSession) SendFrame(streamID uint32, cmd byte, payload []byte) 
 	if aead && payloadLen > 0 {
 		wireLen += aeadOverhead
 	}
-	maxWire := maxMuxControlPayload
-	if cmd == MuxCmdDATA {
-		maxWire = maxMuxPayloadV2
-	}
-	if wireLen > maxWire {
-		return fmt.Errorf("mux frame payload %d exceeds maximum length (%d)", wireLen, maxWire)
+	if wireLen > maxMuxControlPayload {
+		return fmt.Errorf("mux control payload too large: %d", wireLen)
 	}
 	frameLen := MuxHeaderLen + wireLen
 	pool := s.cfg.BufPool
-	if cmd != MuxCmdDATA && s.cfg.HeaderBufPool != nil && frameLen+14 <= MaxHeaderSize {
+	if s.cfg.HeaderBufPool != nil && frameLen+14 <= MaxHeaderSize {
 		pool = s.cfg.HeaderBufPool
 	}
 	bPtr := pool.Get().(*[]byte)
 	buf := *bPtr
 	if frameLen+14 > len(buf) {
 		pool.Put(bPtr)
-		if cmd != MuxCmdDATA {
-			return errors.New("mux frame exceeds buffer size")
-		}
-		buf = make([]byte, frameLen+14)
-		bPtr = &buf
-		pool = nil
-	}
-	frameStart := 14
-	encodeMuxHeader(buf[frameStart:frameStart+MuxHeaderLen], streamID, cmd, wireLen)
-	if payloadLen > 0 {
-		copy(buf[frameStart+7:frameStart+7+payloadLen], payload)
-		if aead {
-			// AEAD: plaintext becomes [nonce|ct|tag] in place; the MUX
-			// header above already declares the sealed (wire) length.
-			s.cfg.Crypto.SealRegion(buf[frameStart+7:], payloadLen)
-		}
-	}
-	// NB: cipher is applied at write time by writeMuxFrameFused (single
-	// cipher+mask pass); do NOT TransformInPlace here.
-	frame := muxOutboundFrame{bPtr: bPtr, pool: pool, payloadOff: frameStart, payloadLen: frameLen, opcode: 0x2, streamID: streamID, cmd: cmd}
-	if !s.writer.enqueue(frame) {
-		return errors.New("mux session writer closed")
-	}
-	return nil
-}
-
-// SendDataFramePreallocated enqueues a MuxCmdDATA frame whose plaintext is
-// already placed at (*bPtr)[14+MuxHeaderLen : 14+MuxHeaderLen+payloadLen].
-// Always takes ownership of bPtr (returns it to BufPool on error or after write).
-func (s *MuxClientSession) SendDataFramePreallocated(streamID uint32, bPtr *[]byte, payloadLen int) error {
-	select {
-	case <-s.closed:
-		if bPtr != nil && s.cfg != nil && s.cfg.BufPool != nil {
-			s.cfg.BufPool.Put(bPtr)
-		}
-		return errors.New("mux session closed")
-	default:
-	}
-	if s.wsConn == nil || s.cfg == nil || s.cfg.BufPool == nil || s.writer == nil {
-		if bPtr != nil && s.cfg != nil && s.cfg.BufPool != nil {
-			s.cfg.BufPool.Put(bPtr)
-		}
-		return nil
-	}
-	aead := s.cfg.Crypto != nil && !s.cfg.Crypto.isXOR()
-	wireLen := payloadLen
-	if aead && payloadLen > 0 {
-		wireLen += aeadOverhead
-	}
-	if wireLen > maxMuxPayloadV2 {
-		s.cfg.BufPool.Put(bPtr)
-		return fmt.Errorf("mux frame payload %d exceeds maximum v2 length (%d)", wireLen, maxMuxPayloadV2)
-	}
-	frameLen := MuxHeaderLen + wireLen
-	buf := *bPtr
-	if frameLen+14 > len(buf) {
-		s.cfg.BufPool.Put(bPtr)
 		return errors.New("mux frame exceeds buffer size")
 	}
-	const frameStart = 14
-	encodeMuxHeader(buf[frameStart:frameStart+MuxHeaderLen], streamID, MuxCmdDATA, wireLen)
+	copy(buf[14+MuxHeaderLen:], payload)
 	if aead && payloadLen > 0 {
-		s.cfg.Crypto.SealRegion(buf[frameStart+7:], payloadLen)
+		s.cfg.Crypto.SealRegion(buf[14+MuxHeaderLen:], payloadLen)
 	}
-	frame := muxOutboundFrame{bPtr: bPtr, pool: s.cfg.BufPool, payloadOff: frameStart, payloadLen: frameLen, opcode: 0x2, streamID: streamID, cmd: MuxCmdDATA}
-	if !s.writer.enqueue(frame) {
-		return errors.New("mux session writer closed")
+	return s.queueFrame(streamID, cmd, bPtr, pool, wireLen, nil)
+}
+
+// queueFrame transfers ownership to the writer, including on enqueue failure.
+func (s *muxSession) queueFrame(id uint32, cmd byte, ptr *[]byte, pool *sync.Pool, wireLen int, closed <-chan struct{}) error {
+	encodeMuxHeader((*ptr)[14:], id, cmd, wireLen)
+	f := muxOutboundFrame{bPtr: ptr, pool: pool, payloadOff: 14, payloadLen: MuxHeaderLen + wireLen, opcode: 0x2, streamID: id, cmd: cmd}
+	var ok bool
+	if cmd == MuxCmdDATA {
+		ok = s.writer.enqueueData(f, closed)
+	} else {
+		ok = s.writer.enqueue(f)
+	}
+	if !ok {
+		return net.ErrClosed
 	}
 	return nil
 }
 
-func (s *MuxClientSession) readLoop() {
+func (s *muxSession) readLoop() {
 	defer s.Close()
+	reader := wsBulkReader{br: s.br}
 	bPtr := s.cfg.BufPool.Get().(*[]byte)
 	defer func() {
 		if bPtr != nil {
@@ -4855,7 +4213,7 @@ func (s *MuxClientSession) readLoop() {
 		if deadlineThrottle(&lastDeadline) {
 			setTCPReadDeadline(s.wsTCPConn, s.cfg.ConnTimeout)
 		}
-		data, err := readWSFrameIntoFused(s.br, s.writer, buf[14:], s.cfg.Crypto.xorOnly())
+		data, err := reader.next(s.writer, buf, s.cfg.Crypto.xorOnly())
 		if err != nil {
 			return
 		}
@@ -4887,7 +4245,7 @@ func (s *MuxClientSession) readLoop() {
 				var openErr error
 				payload, openErr = s.cfg.Crypto.OpenRegion(payload)
 				if openErr != nil {
-					logDebug("[CLIENT-MUX] Stream %d aead open failed: %v", streamID, openErr)
+					logDebug("[MUX] Stream %d aead open failed: %v", streamID, openErr)
 					s.streamsMu.RLock()
 					st, ok := s.streams[streamID]
 					s.streamsMu.RUnlock()
@@ -4909,7 +4267,12 @@ func (s *MuxClientSession) readLoop() {
 				s.applyWindow(streamID, payload)
 				continue
 			}
-
+			if cmd == MuxCmdSYN {
+				if s.server {
+					s.acceptStream(streamID, payload)
+				}
+				continue
+			}
 			s.streamsMu.RLock()
 			st, ok := s.streams[streamID]
 			s.streamsMu.RUnlock()
@@ -4924,40 +4287,23 @@ func (s *MuxClientSession) readLoop() {
 			switch cmd {
 			case MuxCmdDATA:
 				if len(payload) > 0 {
-					if len(payload) <= muxSmallPayloadCopyLimit {
-						sPtr := muxSmallBufPool.Get().(*[]byte)
-						copy(*sPtr, payload)
-						st.enqueueDataFrame(muxDataFrame{
-							data: (*sPtr)[:len(payload)],
-							bPtr: sPtr,
-							pool: muxSmallBufPool,
-						})
-					} else if isLastFrame && len(data) <= len(buf)-14 {
-						nextBPtr := s.cfg.BufPool.Get().(*[]byte)
-						frame := muxDataFrame{
-							data: payload,
-							bPtr: bPtr,
-							pool: s.cfg.BufPool,
-						}
-						bPtr = nextBPtr
+					if len(payload) > muxSmallPayloadCopyLimit && isLastFrame && len(data) <= len(buf)-14 {
+						// Only the last frame may take the entire buffer from the session reader.
+						frame := muxDataFrame{data: payload, bPtr: bPtr, pool: s.cfg.BufPool}
+						bPtr = s.cfg.BufPool.Get().(*[]byte)
 						buf = *bPtr
 						st.enqueueDataFrame(frame)
+					} else if len(data) > len(buf)-14 && len(payload) > len(buf) {
+						// The WebSocket reader already gave this oversized frame its own storage.
+						st.enqueueDataFrame(muxDataFrame{data: payload})
 					} else {
-						cPtr := s.cfg.BufPool.Get().(*[]byte)
-						cBuf := *cPtr
-						if len(payload) <= len(cBuf) {
-							copy(cBuf[:len(payload)], payload)
-							st.enqueueDataFrame(muxDataFrame{
-								data: cBuf[:len(payload)],
-								bPtr: cPtr,
-								pool: s.cfg.BufPool,
-							})
-						} else {
-							s.cfg.BufPool.Put(cPtr)
-							cp := make([]byte, len(payload))
-							copy(cp, payload)
-							st.enqueueDataFrame(muxDataFrame{data: cp})
+						pool := s.cfg.BufPool
+						if len(payload) <= muxSmallPayloadCopyLimit {
+							pool = muxSmallBufPool
 						}
+						ptr := pool.Get().(*[]byte)
+						copy(*ptr, payload)
+						st.enqueueDataFrame(muxDataFrame{data: (*ptr)[:len(payload)], bPtr: ptr, pool: pool})
 					}
 				}
 			case MuxCmdFIN:
@@ -4972,7 +4318,7 @@ func (s *MuxClientSession) readLoop() {
 // MuxClientPool manages active Mux sessions on the client side.
 type MuxClientPool struct {
 	cfg      *Config
-	sessions []*MuxClientSession
+	sessions []*muxSession
 	mu       sync.Mutex
 	maxSess  int
 	roundIdx uint32
@@ -4986,7 +4332,7 @@ func NewMuxClientPool(cfg *Config, maxSessions int) *MuxClientPool {
 	p := &MuxClientPool{
 		cfg:      cfg,
 		maxSess:  maxSessions,
-		sessions: make([]*MuxClientSession, 0, maxSessions),
+		sessions: make([]*muxSession, 0, maxSessions),
 	}
 	if cfg != nil && cfg.Upstream != "" {
 		go p.prewarm()
@@ -5023,7 +4369,7 @@ func (p *MuxClientPool) prewarm() {
 	p.mu.Unlock()
 }
 
-func (p *MuxClientPool) pickBestSessionLocked() *MuxClientSession {
+func (p *MuxClientPool) pickBestSessionLocked() *muxSession {
 	if len(p.sessions) == 0 {
 		return nil
 	}
@@ -5032,7 +4378,7 @@ func (p *MuxClientPool) pickBestSessionLocked() *MuxClientSession {
 	}
 
 	var minScore int64 = -1
-	var candidates []*MuxClientSession
+	var candidates []*muxSession
 
 	for _, s := range p.sessions {
 		// Weight outbound writer queue depth 4x so interactive web streams
@@ -5055,7 +4401,7 @@ func (p *MuxClientPool) pickBestSessionLocked() *MuxClientSession {
 	return candidates[idx]
 }
 
-func (p *MuxClientPool) GetSession() (*MuxClientSession, error) {
+func (p *MuxClientPool) GetSession() (*muxSession, error) {
 	for {
 		p.mu.Lock()
 
@@ -5166,33 +4512,16 @@ func (p *MuxClientPool) dialBackgroundSession() {
 	p.mu.Unlock()
 }
 
-func (p *MuxClientPool) dialNewSession() (*MuxClientSession, error) {
+func (p *MuxClientPool) dialNewSession() (*muxSession, error) {
 	setupStart := time.Now()
-	wsConn, br, wsTCPConn, err := dialUpstreamWS(p.cfg)
+	wsConn, br, wsTCPConn, err := openWSTunnel(p.cfg, "MUX")
 	if err != nil {
 		return nil, err
 	}
-
-	targetPayload := []byte("MUX\n")
-	targetPayload = p.cfg.Crypto.sealFrame(targetPayload)
-	if err := writeWSFrame(wsConn, targetPayload, 0x2, true); err != nil {
-		wsConn.Close()
-		return nil, err
-	}
-
-	setTCPReadDeadline(wsTCPConn, p.cfg.ConnTimeout)
-	okFrame, err := readWSFrame(br, wsConn, p.cfg.Crypto)
-	if err != nil {
-		wsConn.Close()
-		return nil, err
-	}
-	if !strings.HasPrefix(string(okFrame), "OK") {
-		wsConn.Close()
-		return nil, errors.New("mux auth rejected by server")
-	}
-
-	logInfo("[MUX] Client session established to upstream")
-	return newMuxClientSession(wsConn, br, wsTCPConn, p.cfg, time.Since(setupStart)), nil
+	s := newMuxSession(wsConn, br, wsTCPConn, p.cfg, time.Since(setupStart), false)
+	go s.readLoop()
+	go s.heartbeatLoop()
+	return s, nil
 }
 
 func (p *MuxClientPool) Close() {
@@ -5206,55 +4535,37 @@ func (p *MuxClientPool) Close() {
 }
 
 // relayMuxClient multiplexes a single user connection over an active MuxSession.
-func relayMuxClient(localConn net.Conn, ver byte, initialPayload []byte, targetAddr string, cfg *Config) bool {
+func relayMuxClient(localConn net.Conn, response, initialPayload []byte, targetAddr string, cfg *Config) bool {
+	// HTTP and SOCKS handshakes are bounded well below one SYN. Leave
+	// oversized future inputs to the 1:1 relay before opening a stream.
+	tLen := len(targetAddr)
+	needed := 2 + tLen + len(initialPayload)
+	if needed > maxMuxControlPayload || (!cfg.Crypto.isXOR() && needed+aeadOverhead > maxMuxControlPayload) {
+		return false
+	}
 	session, err := cfg.MuxPool.GetSession()
 	if err != nil || session == nil {
 		return false
 	}
 
 	session.streamsMu.Lock()
-	streamID := atomic.AddUint32(&session.nextStreamID, 1)
-	for streamID == 0 || session.streams[streamID] != nil {
-		streamID = atomic.AddUint32(&session.nextStreamID, 1)
-	}
-	stream := newMuxStream(streamID, session)
-	stream.onClose = func() {
+	if !session.IsAlive() {
+		session.streamsMu.Unlock()
 		session.decrementActiveStreams()
+		return false
 	}
+	session.nextStreamID++
+	for session.nextStreamID == 0 || session.streams[session.nextStreamID] != nil {
+		session.nextStreamID++
+	}
+	streamID := session.nextStreamID
+	// Register under streamsMu so a concurrent VERSION cannot miss this stream.
+	stream := newMuxStream(streamID, session)
 	session.streams[streamID] = stream
-	// W3: start bounded if the server already advertised its window. The
-	// load MUST happen after insertion and under streamsMu: applyPeerVersion
-	// stores peerWindow and then walks the map, so with this ordering either
-	// we observe the window here or its walk observes this stream. Loading
-	// before insertion let a concurrent VERSION miss the stream, leaving it
-	// permanently unbounded (no upload flow control).
-	if w := session.peerWindow.Load(); w > 0 {
-		stream.sendGate.Enable(w)
-	}
 	session.streamsMu.Unlock()
 
 	defer stream.Close()
 
-	tLen := len(targetAddr)
-	if tLen > 65535-2 {
-		logError("[CLIENT-MUX] Target address length %d exceeds max protocol limit", tLen)
-		return false
-	}
-	maxSynPayload := maxMuxControlPayload
-	if cfg != nil && cfg.Crypto != nil && !cfg.Crypto.isXOR() {
-		maxSynPayload -= aeadOverhead
-	}
-	maxInitialInSYN := maxSynPayload - 2 - tLen
-	var synInitial []byte
-	var remainingInitial []byte
-	if len(initialPayload) > maxInitialInSYN {
-		synInitial = initialPayload[:maxInitialInSYN]
-		remainingInitial = initialPayload[maxInitialInSYN:]
-	} else {
-		synInitial = initialPayload
-	}
-
-	needed := 2 + tLen + len(synInitial)
 	var synStack [256]byte
 	var synPayload []byte
 	if needed <= len(synStack) {
@@ -5264,9 +4575,7 @@ func relayMuxClient(localConn net.Conn, ver byte, initialPayload []byte, targetA
 	}
 	binary.BigEndian.PutUint16(synPayload[:2], uint16(tLen))
 	copy(synPayload[2:2+tLen], targetAddr)
-	if len(synInitial) > 0 {
-		copy(synPayload[2+tLen:], synInitial)
-	}
+	copy(synPayload[2+tLen:], initialPayload)
 
 	if err := session.SendFrame(streamID, MuxCmdSYN, synPayload); err != nil {
 		logDebug("[CLIENT-MUX] Send SYN failed: %v", err)
@@ -5274,885 +4583,78 @@ func relayMuxClient(localConn net.Conn, ver byte, initialPayload []byte, targetA
 		return false
 	}
 
-	if len(remainingInitial) > 0 {
-		if _, err := stream.Write(remainingInitial); err != nil {
-			logDebug("[CLIENT-MUX] Write remaining initial DATA failed: %v", err)
-			return false
-		}
-	}
-
-	if ver == 0x05 {
-		if _, err := localConn.Write(socks5OKResp); err != nil {
-			stream.Close()
-			return true
-		}
-	} else if initialPayload == nil {
-		if _, err := localConn.Write(http200Resp); err != nil {
-			stream.Close()
+	if response != nil {
+		if _, err := localConn.Write(response); err != nil {
+			stream.Reset()
 			return true
 		}
 	}
 
 	logDebug("[CLIENT-MUX] Stream %d -> %s (0-RTT)", streamID, targetAddr)
 
-	var halfClosed atomic.Bool
-	errCh := make(chan error, 2)
-
-	go func() {
-		const payloadStart = 14 + MuxHeaderLen
-		var localUp int64
-		var lastReadSet time.Time
-		readTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-		defer func() {
-			if localUp > 0 {
-				stats.AddBytes(localUp, 0)
-			}
-		}()
-		for {
-			bPtr := cfg.BufPool.Get().(*[]byte)
-			buf := *bPtr
-			limit := session.maxDataChunkLen(len(buf))
-			if halfClosed.Load() {
-				refreshReadDeadline(localConn, readTimeout, &lastReadSet)
-			}
-			nr, errRead := localConn.Read(buf[payloadStart : payloadStart+limit])
-			if nr > 0 {
-				if !stream.sendGate.Acquire(nr, stream.closed) {
-					cfg.BufPool.Put(bPtr)
-					errCh <- errors.New("stream closed")
-					return
-				}
-				if errWrite := session.SendDataFramePreallocated(streamID, bPtr, nr); errWrite != nil {
-					errCh <- errWrite
-					return
-				}
-				bPtr = nil
-				localUp += int64(nr)
-				if localUp >= 256*1024 {
-					stats.AddBytes(localUp, 0)
-					localUp = 0
-				}
-			}
-			if bPtr != nil {
-				cfg.BufPool.Put(bPtr)
-			}
-			if errRead != nil {
-				if errRead == io.EOF {
-					_ = session.SendFrame(streamID, MuxCmdFIN, nil)
-					errCh <- nil
-				} else {
-					stream.Close()
-					errCh <- errRead
-				}
-				return
-			}
-		}
-	}()
-
-	go func() {
-		// W3 receive-side refund accumulator (client -> server WINDOW).
-		var refundPending int64
-		var localDown int64
-		defer func() {
-			if localDown > 0 {
-				stats.AddBytes(0, localDown)
-			}
-		}()
-		// The local app may stop draining (M6 wedge): bound the egress
-		// write so this pump cannot pin its buffers forever.
-		var lastWriteSet time.Time
-		writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-		for {
-			frame, errRead := stream.ReadFrame()
-			if errRead != nil {
-				if errRead == io.EOF {
-					if tc, ok := localConn.(*net.TCPConn); ok {
-						_ = tc.CloseWrite()
-					}
-					if cfg.ConnTimeout > 0 {
-						_ = localConn.SetReadDeadline(time.Now().Add(time.Duration(cfg.ConnTimeout) * time.Second))
-						halfClosed.Store(true)
-					}
-					errCh <- nil
-				} else {
-					errCh <- errRead
-				}
-				return
-			}
-			nr := len(frame.data)
-			if nr > 0 {
-				refreshWriteDeadline(localConn, writeTimeout, &lastWriteSet)
-				_, errWrite := localConn.Write(frame.data)
-				frame.release()
-				if errWrite != nil {
-					errCh <- errWrite
-					return
-				}
-				localDown += int64(nr)
-				if localDown >= 256*1024 {
-					stats.AddBytes(0, localDown)
-					localDown = 0
-				}
-				// Only accumulate once the server negotiated.
-				if session.peerWindow.Load() == 0 {
-					refundPending = 0
-				} else {
-					refundPending += int64(nr)
-					if refundPending >= muxRefundThreshold {
-						var wb [4]byte
-						binary.BigEndian.PutUint32(wb[:], uint32(refundPending))
-						refundPending = 0
-						_ = session.SendFrame(streamID, MuxCmdWINDOW, wb[:])
-					}
-				}
-			} else {
-				frame.release()
-			}
-		}
-	}()
-
-	// Wait for both directions on clean half-close (nil), or exit immediately on first error.
-	if err1 := <-errCh; err1 == nil {
-		<-errCh
+	if stream.setTargetConn(localConn) {
+		stream.relayTCP(localConn)
 	}
-	localConn.Close()
-	stream.Close()
 	return true
-}
-
-// MuxServerSession handles a single WebSocket tunnel on the server side.
-// Egress is serialized by a dedicated muxOutboundWriter (same DRR +
-// priority scheduler as the client) — there is no writeMu across IO.
-type MuxServerSession struct {
-	wsConn    net.Conn
-	br        *bufio.Reader
-	wsTCPConn *net.TCPConn
-	cfg       *Config
-	writer    *muxOutboundWriter
-	streams   map[uint32]*MuxServerStream
-	streamsMu sync.RWMutex
-	closed    chan struct{}
-	closeOnce sync.Once
-	// W3: peer-advertised receive window in bytes (0 = not negotiated).
-	peerWindow atomic.Int64
-}
-
-func (s *MuxServerSession) maxDataChunkLen(bufLen int) int {
-	const payloadStart = 14 + MuxHeaderLen
-	limit := bufLen - payloadStart
-	if s.cfg != nil && s.cfg.Crypto != nil && !s.cfg.Crypto.isXOR() {
-		limit -= aeadOverhead
-	}
-	maxChunk := maxMuxV2Chunk
-	if s.cfg != nil && s.cfg.Crypto != nil && !s.cfg.Crypto.isXOR() && maxChunk > maxMuxPayloadV2-aeadOverhead {
-		maxChunk = maxMuxPayloadV2 - aeadOverhead
-	}
-	if limit > maxChunk {
-		limit = maxChunk
-	}
-	if limit < 1 {
-		limit = 1
-	}
-	return limit
-}
-
-type MuxServerStream struct {
-	id          uint32
-	session     *MuxServerSession
-	writeChan   chan muxDataFrame
-	targetMu    sync.Mutex
-	targetConn  net.Conn
-	closed      chan struct{}
-	closeOnce   sync.Once
-	bufMu       sync.Mutex
-	queuedBytes int64
-	hasSpace    chan struct{}
-	ingress     chan muxDataFrame
-	// inFlight: same FIFO-preservation gate as MuxStream — see the comment
-	// there. Fast-path direct pushes into writeChan require inFlight == 0.
-	inFlight atomic.Int64
-	// W3 upload credit toward the client: bounded once the client's
-	// VERSION frame is observed.
-	sendGate *creditGate
-	// W3 refund accumulator (bytes written to the target -> WINDOW).
-	refundPending int64
-	eofSent       atomic.Bool
-}
-
-func newMuxServerStream(id uint32, session *MuxServerSession) *MuxServerStream {
-	st := &MuxServerStream{id: id, session: session, writeChan: make(chan muxDataFrame, muxStreamAppQueue), closed: make(chan struct{}), hasSpace: make(chan struct{}, 1), sendGate: newCreditGate()}
-	// nil session is tolerated (bare fixtures): those streams can never
-	// negotiate, so the gate simply stays unbounded.
-	if session != nil {
-		if w := session.peerWindow.Load(); w > 0 {
-			st.sendGate.Enable(w)
-		}
-	}
-	return st
-}
-
-// addConsumed books n bytes written toward the target and emits a WINDOW
-// refund once the refresh threshold is reached. Single-goroutine per
-// stream (handleNewStream hands off to its pump before any concurrency).
-func (s *MuxServerStream) addConsumed(n int) {
-	if n <= 0 {
-		return
-	}
-	if s.session.peerWindow.Load() == 0 {
-		s.refundPending = 0
-		return
-	}
-	s.refundPending += int64(n)
-	if s.refundPending < muxRefundThreshold {
-		return
-	}
-	var wb [4]byte
-	binary.BigEndian.PutUint32(wb[:], uint32(s.refundPending))
-	s.refundPending = 0
-	_ = s.session.SendFrame(s.id, MuxCmdWINDOW, wb[:])
-}
-
-func (s *MuxServerStream) enqueueDataFrame(frame muxDataFrame) bool {
-	s.bufMu.Lock()
-	select {
-	case <-s.closed:
-		s.bufMu.Unlock()
-		frame.release()
-		return false
-	default:
-	}
-	dataLen := int64(len(frame.data))
-	// Fast path: if ingress queue is empty, no frame is in flight
-	// (inFlight == 0) and the byte budget allows, bypass deliveryLoop
-	// directly into writeChan. inFlight gating preserves per-stream FIFO
-	// (see MuxStream.enqueueDataFrame).
-	if len(s.ingress) == 0 && s.inFlight.Load() == 0 && s.queuedBytes+dataLen <= muxServerStreamBufferLimit {
-		select {
-		case s.writeChan <- frame:
-			s.queuedBytes += dataLen
-			s.bufMu.Unlock()
-			return true
-		default:
-		}
-	}
-	if s.ingress == nil {
-		s.ingress = make(chan muxDataFrame, muxStreamIngressQueue)
-		go s.deliveryLoop()
-	}
-	s.inFlight.Add(1)
-	select {
-	case s.ingress <- frame:
-		s.bufMu.Unlock()
-		return true
-	default:
-		s.inFlight.Add(-1)
-	}
-	// Ingress overflow. Close() takes bufMu again (not reentrant): unlock
-	// first, otherwise handleServerMux's read loop self-deadlocks.
-	s.bufMu.Unlock()
-	logWarn("[SERVER-MUX] Stream %d ingress queue full, resetting stream", s.id)
-	frame.release()
-	s.Close()
-	_ = s.session.SendFrame(s.id, MuxCmdRST, nil)
-	return false
-}
-
-func (s *MuxServerStream) deliveryLoop() {
-	for {
-		select {
-		case <-s.closed:
-			return
-		case frame := <-s.ingress:
-			if !s.PushDataFrame(frame) {
-				frame.release()
-			}
-			s.inFlight.Add(-1)
-		}
-	}
-}
-
-func (s *MuxServerStream) PushDataFrame(frame muxDataFrame) bool {
-	dataLen := int64(len(frame.data))
-	var stall *time.Timer
-	for {
-		s.bufMu.Lock()
-		select {
-		case <-s.closed:
-			s.bufMu.Unlock()
-			if stall != nil {
-				stall.Stop()
-			}
-			return false
-		default:
-		}
-		if s.queuedBytes+dataLen <= muxServerStreamBufferLimit {
-			select {
-			case s.writeChan <- frame:
-				s.queuedBytes += dataLen
-				s.bufMu.Unlock()
-				if stall != nil {
-					stall.Stop()
-				}
-				return true
-			default:
-			}
-		}
-		s.bufMu.Unlock()
-		if stall == nil {
-			stall = time.NewTimer(muxPushStallTimeout)
-		} else {
-			if !stall.Stop() {
-				select {
-				case <-stall.C:
-				default:
-				}
-			}
-			stall.Reset(muxPushStallTimeout)
-		}
-		select {
-		case <-s.closed:
-			stall.Stop()
-			return false
-		case <-s.hasSpace:
-			continue
-		case <-stall.C:
-			logWarn("[SERVER-MUX] Stream %d receive backpressure timeout, resetting stream", s.id)
-			s.Close()
-			_ = s.session.SendFrame(s.id, MuxCmdRST, nil)
-			return false
-		}
-	}
-}
-
-func (s *MuxServerStream) PushData(data []byte) bool {
-	return s.PushDataFrame(muxDataFrame{data: data})
-}
-
-func (s *MuxServerStream) consumedBytes(n int) {
-	if n <= 0 {
-		return
-	}
-	s.bufMu.Lock()
-	s.queuedBytes -= int64(n)
-	if s.queuedBytes < 0 {
-		s.queuedBytes = 0
-	}
-	if s.queuedBytes < muxServerStreamBufferLimit {
-		select {
-		case s.hasSpace <- struct{}{}:
-		default:
-		}
-	}
-	s.bufMu.Unlock()
-}
-
-func (s *MuxServerStream) QueuedBytes() int64 {
-	s.bufMu.Lock()
-	defer s.bufMu.Unlock()
-	return s.queuedBytes
-}
-
-func (s *MuxServerStream) setTargetConn(conn net.Conn) bool {
-	s.targetMu.Lock()
-	defer s.targetMu.Unlock()
-	select {
-	case <-s.closed:
-		if conn != nil {
-			_ = conn.Close()
-		}
-		return false
-	default:
-	}
-	if s.targetConn != nil {
-		_ = s.targetConn.Close()
-	}
-	s.targetConn = conn
-	return true
-}
-
-func (s *MuxServerStream) closeTargetConn() {
-	s.targetMu.Lock()
-	defer s.targetMu.Unlock()
-	if s.targetConn != nil {
-		_ = s.targetConn.Close()
-		s.targetConn = nil
-	}
-}
-
-func (s *MuxServerStream) targetConnSnapshot() net.Conn {
-	s.targetMu.Lock()
-	defer s.targetMu.Unlock()
-	return s.targetConn
-}
-
-func (s *MuxServerStream) Close() {
-	s.closeOnce.Do(func() {
-		close(s.closed)
-		s.sendGate.Close()
-		s.closeTargetConn()
-		if !s.eofSent.Load() && s.session != nil && s.session.writer != nil {
-			s.session.writer.dropStream(s.id)
-		}
-		s.bufMu.Lock()
-		s.queuedBytes = 0
-		ing := s.ingress
-		s.bufMu.Unlock()
-		for {
-			select {
-			case frame := <-s.writeChan:
-				frame.release()
-			case frame := <-ing:
-				frame.release()
-			default:
-				return
-			}
-		}
-	})
-}
-
-func (s *MuxServerSession) Close() {
-	s.closeOnce.Do(func() {
-		close(s.closed)
-		s.wsConn.Close()
-		if s.writer != nil {
-			s.writer.close()
-		}
-
-		s.streamsMu.Lock()
-		activeStreams := make([]*MuxServerStream, 0, len(s.streams))
-		for _, st := range s.streams {
-			activeStreams = append(activeStreams, st)
-		}
-		s.streams = make(map[uint32]*MuxServerStream)
-		s.streamsMu.Unlock()
-
-		for _, st := range activeStreams {
-			st.Close()
-		}
-	})
-}
-
-func (s *MuxServerSession) SendFrame(streamID uint32, cmd byte, payload []byte) error {
-	select {
-	case <-s.closed:
-		return errors.New("mux server session closed")
-	default:
-	}
-	if s.writer == nil {
-		return s.sendFrameInline(streamID, cmd, payload)
-	}
-	if cmd == MuxCmdRST {
-		s.writer.dropStream(streamID)
-	}
-	payloadLen := len(payload)
-	aead := s.cfg.Crypto != nil && !s.cfg.Crypto.isXOR()
-	wireLen := payloadLen
-	if aead && payloadLen > 0 {
-		wireLen += aeadOverhead
-	}
-	maxWire := maxMuxControlPayload
-	if cmd == MuxCmdDATA {
-		maxWire = maxMuxPayloadV2
-	}
-	if wireLen > maxWire {
-		return fmt.Errorf("mux server frame payload %d exceeds maximum length (%d)", wireLen, maxWire)
-	}
-	frameLen := MuxHeaderLen + wireLen
-	pool := s.cfg.BufPool
-	if cmd != MuxCmdDATA && s.cfg.HeaderBufPool != nil && frameLen+14 <= MaxHeaderSize {
-		pool = s.cfg.HeaderBufPool
-	}
-	bPtr := pool.Get().(*[]byte)
-	buf := *bPtr
-	if frameLen+14 > len(buf) {
-		pool.Put(bPtr)
-		if cmd != MuxCmdDATA {
-			return errors.New("mux server frame exceeds buffer")
-		}
-		buf = make([]byte, frameLen+14)
-		bPtr = &buf
-		pool = nil
-	}
-	frameStart := 14
-	encodeMuxHeader(buf[frameStart:frameStart+MuxHeaderLen], streamID, cmd, wireLen)
-	if payloadLen > 0 {
-		copy(buf[frameStart+7:frameStart+7+payloadLen], payload)
-		if aead {
-			s.cfg.Crypto.SealRegion(buf[frameStart+7:], payloadLen)
-		}
-	}
-	// NB: cipher is applied at write time by writeMuxFrameUnmasked (single
-	// pass, unmasked server frames); do NOT TransformInPlace here.
-	frame := muxOutboundFrame{bPtr: bPtr, pool: pool, payloadOff: frameStart, payloadLen: frameLen, opcode: 0x2, streamID: streamID, cmd: cmd}
-	if !s.writer.enqueue(frame) {
-		return errors.New("mux server session writer closed")
-	}
-	return nil
-}
-
-// SendDataFramePreallocated enqueues a MuxCmdDATA frame whose plaintext is
-// already placed at (*bPtr)[14+MuxHeaderLen : 14+MuxHeaderLen+payloadLen].
-// Always takes ownership of bPtr (returns it to BufPool on error or after write).
-func (s *MuxServerSession) SendDataFramePreallocated(streamID uint32, bPtr *[]byte, payloadLen int) error {
-	select {
-	case <-s.closed:
-		if bPtr != nil && s.cfg != nil && s.cfg.BufPool != nil {
-			s.cfg.BufPool.Put(bPtr)
-		}
-		return errors.New("mux server session closed")
-	default:
-	}
-	if s.writer == nil {
-		var err error
-		if bPtr != nil {
-			const payloadStart = 14 + MuxHeaderLen
-			err = s.sendFrameInline(streamID, MuxCmdDATA, (*bPtr)[payloadStart:payloadStart+payloadLen])
-			if s.cfg != nil && s.cfg.BufPool != nil {
-				s.cfg.BufPool.Put(bPtr)
-			}
-		}
-		return err
-	}
-	aead := s.cfg.Crypto != nil && !s.cfg.Crypto.isXOR()
-	wireLen := payloadLen
-	if aead && payloadLen > 0 {
-		wireLen += aeadOverhead
-	}
-	if wireLen > maxMuxPayloadV2 {
-		s.cfg.BufPool.Put(bPtr)
-		return fmt.Errorf("mux server frame payload %d exceeds maximum v2 length (%d)", wireLen, maxMuxPayloadV2)
-	}
-	frameLen := MuxHeaderLen + wireLen
-	buf := *bPtr
-	if frameLen+14 > len(buf) {
-		s.cfg.BufPool.Put(bPtr)
-		return errors.New("mux server frame exceeds buffer")
-	}
-	const frameStart = 14
-	encodeMuxHeader(buf[frameStart:frameStart+MuxHeaderLen], streamID, MuxCmdDATA, wireLen)
-	if aead && payloadLen > 0 {
-		s.cfg.Crypto.SealRegion(buf[frameStart+7:], payloadLen)
-	}
-	frame := muxOutboundFrame{bPtr: bPtr, pool: s.cfg.BufPool, payloadOff: frameStart, payloadLen: frameLen, opcode: 0x2, streamID: streamID, cmd: MuxCmdDATA}
-	if !s.writer.enqueue(frame) {
-		return errors.New("mux server session writer closed")
-	}
-	return nil
-}
-
-// sendFrameInline is the legacy direct-write path used only when a bare
-// MuxServerSession fixture has no writer (unit tests that construct the
-// struct literal without handleServerMux). Production always sets writer.
-// AEAD mode is unsupported here (tests only exercise legacy XOR).
-func (s *MuxServerSession) sendFrameInline(streamID uint32, cmd byte, payload []byte) error {
-	if s.wsConn == nil || s.cfg == nil || s.cfg.BufPool == nil {
-		return errors.New("mux server session not initialized")
-	}
-	if s.cfg.Crypto != nil && !s.cfg.Crypto.isXOR() {
-		return errors.New("sendFrameInline does not support aead mode")
-	}
-	payloadLen := len(payload)
-	maxWire := maxMuxControlPayload
-	if cmd == MuxCmdDATA {
-		maxWire = maxMuxPayloadV2
-	}
-	if payloadLen > maxWire {
-		return fmt.Errorf("mux server frame payload %d exceeds maximum length (%d)", payloadLen, maxWire)
-	}
-
-	frameLen := MuxHeaderLen + payloadLen
-	bPtr := s.cfg.BufPool.Get().(*[]byte)
-	defer s.cfg.BufPool.Put(bPtr)
-	buf := *bPtr
-
-	if frameLen+14 > len(buf) {
-		return errors.New("mux server frame exceeds buffer")
-	}
-
-	frameStart := 14
-	encodeMuxHeader(buf[frameStart:frameStart+MuxHeaderLen], streamID, cmd, payloadLen)
-	if payloadLen > 0 {
-		copy(buf[frameStart+7:frameStart+7+payloadLen], payload)
-	}
-
-	if s.cfg.Crypto != nil {
-		s.cfg.Crypto.TransformInPlace(buf[frameStart : frameStart+frameLen])
-	}
-
-	return writeWSFramePreallocated(s.wsConn, buf, frameStart, frameLen, 0x2, false)
 }
 
 func handleServerMux(wsConn net.Conn, br *bufio.Reader, wsTCPConn *net.TCPConn, cfg *Config, setupDur time.Duration) {
-	logInfo("[SERVER] Mux Session requested")
-	var ok []byte
-	ok = okCiphered(cfg.Crypto)
-	if err := writeWSFrame(wsConn, ok, 0x2, false); err != nil {
+	if err := writeWSFrame(wsConn, okCiphered(cfg.Crypto), 0x2, false); err != nil {
 		return
 	}
-
-	session := &MuxServerSession{
-		wsConn:    wsConn,
-		br:        br,
-		wsTCPConn: wsTCPConn,
-		cfg:       cfg,
-		streams:   make(map[uint32]*MuxServerStream),
-		closed:    make(chan struct{}),
-	}
-	// Server never masks; prng unused by the unmasked write path.
-	session.writer = newMuxOutboundWriterBatched(wsConn, nil, cfg.Crypto, false, time.Duration(cfg.ConnTimeout)*time.Second, writevBatchFor(setupDur))
-	defer session.Close()
-
-	// W3 / MUX v2 version negotiation: advertise our version + initial receive
-	// window right after the session handshake. Old clients skip the
-	// unknown command; new clients answer with their own VERSION.
-	win16 := muxInitialWindowKib
-	if win16 > 65535 {
-		win16 = 65535
-	}
-	_ = session.SendFrame(0, MuxCmdVERSION, []byte{muxProtoVersion, byte(win16 >> 8), byte(win16 & 0xff)})
-	if muxInitialWindowKib > 65535 {
-		var wb [4]byte
-		binary.BigEndian.PutUint32(wb[:], uint32(muxInitialWindowKib))
-		_ = session.SendFrame(0, MuxCmdWINDOW, wb[:])
-	}
-
+	session := newMuxSession(wsConn, br, wsTCPConn, cfg, setupDur, true)
 	logInfo("[SERVER] Mux Session active")
-
-	bPtr := cfg.BufPool.Get().(*[]byte)
-	defer func() {
-		if bPtr != nil {
-			cfg.BufPool.Put(bPtr)
-			bPtr = nil
-		}
-	}()
-	buf := *bPtr
-	var lastDeadline time.Time
-
-	for {
-		if deadlineThrottle(&lastDeadline) {
-			setTCPReadDeadline(wsTCPConn, cfg.ConnTimeout)
-		}
-		data, err := readWSFrameIntoFused(br, session.writer, buf[14:], cfg.Crypto.xorOnly())
-		if err != nil {
-			return
-		}
-
-		streamID, cmd, payloadLen, okHdr := decodeMuxHeader(data)
-		if !okHdr || len(data) < MuxHeaderLen+payloadLen {
-			continue
-		}
-		frameLimit := MuxHeaderLen + payloadLen
-		if frameLimit < len(data) && isValidCoalescedMuxTail(data[frameLimit:]) {
-			frameLimit = len(data)
-		}
-
-		for off := 0; off < frameLimit; {
-			if off > 0 {
-				var okNext bool
-				streamID, cmd, payloadLen, okNext = decodeMuxHeader(data[off:])
-				if !okNext || off+MuxHeaderLen+payloadLen > frameLimit {
-					break
-				}
-			}
-			payload := data[off+MuxHeaderLen : off+MuxHeaderLen+payloadLen]
-			off += MuxHeaderLen + payloadLen
-			isLastFrame := off >= frameLimit
-
-			// AEAD mode: open the sealed region in place before dispatch
-			// (empty payloads — FIN/RST — were never sealed).
-			if cfg.Crypto != nil && !cfg.Crypto.isXOR() && len(payload) > 0 {
-				var openErr error
-				payload, openErr = cfg.Crypto.OpenRegion(payload)
-				if openErr != nil {
-					logDebug("[SERVER-MUX] Stream %d aead open failed: %v", streamID, openErr)
-					session.streamsMu.RLock()
-					st, ok := session.streams[streamID]
-					session.streamsMu.RUnlock()
-					if ok {
-						st.Close()
-						session.SendFrame(streamID, MuxCmdRST, nil)
-					}
-					continue
-				}
-			}
-
-			// W3 control frames: VERSION records the client's window (first
-			// wins) and enables bounded server->client sends on live streams;
-			// WINDOW credits a specific stream's upload gate or extends session window.
-			if cmd == MuxCmdVERSION {
-				if len(payload) == 3 && payload[0] >= 1 && session.peerWindow.Load() == 0 {
-					kib := int(binary.BigEndian.Uint16(payload[1:3]))
-					if kib < muxWindowMinKib {
-						kib = muxWindowMinKib
-					}
-					window := int64(kib) * 1024
-					session.peerWindow.Store(window)
-					session.streamsMu.RLock()
-					for _, st := range session.streams {
-						st.sendGate.Enable(window)
-					}
-					session.streamsMu.RUnlock()
-					logDebug("[SERVER-MUX] peer VERSION v%d received; send window enabled (kib=%d)", payload[0], kib)
-				}
-				continue
-			}
-			if cmd == MuxCmdWINDOW {
-				if len(payload) == 4 {
-					val := binary.BigEndian.Uint32(payload)
-					if streamID == 0 {
-						if val >= muxWindowMinKib && val <= maxMuxV2WindowKiB {
-							newWin := int64(val) * 1024
-							oldWin := session.peerWindow.Swap(newWin)
-							if newWin > oldWin {
-								session.streamsMu.RLock()
-								for _, st := range session.streams {
-									st.sendGate.UpgradeWindow(newWin)
-								}
-								session.streamsMu.RUnlock()
-								logDebug("[SERVER-MUX] peer 32-bit WINDOW extension applied (kib=%d)", val)
-							}
-						}
-					} else if val > 0 && uint64(val) <= uint64(maxMuxV2WindowKiB)*1024 {
-						session.streamsMu.RLock()
-						st, ok := session.streams[streamID]
-						session.streamsMu.RUnlock()
-						if ok {
-							st.sendGate.Release(int64(val))
-						}
-					}
-				}
-				continue
-			}
-
-			switch cmd {
-			case MuxCmdSYN:
-				if len(payload) < 2 {
-					continue
-				}
-				tLen := int(binary.BigEndian.Uint16(payload[:2]))
-				if len(payload) < 2+tLen {
-					continue
-				}
-				targetStr := string(payload[2 : 2+tLen])
-				var initialData []byte
-				if len(payload) > 2+tLen {
-					initialData = make([]byte, len(payload)-(2+tLen))
-					copy(initialData, payload[2+tLen:])
-				}
-
-				if cfg != nil && cfg.MaxConns > 0 && !tryAcquireConn(int64(cfg.MaxConns)) {
-					logWarn("[SERVER-MUX] MaxConns (%d) reached, rejecting stream %d", cfg.MaxConns, streamID)
-					session.SendFrame(streamID, MuxCmdRST, nil)
-					continue
-				}
-
-				session.streamsMu.Lock()
-				if oldSt, ok := session.streams[streamID]; ok {
-					delete(session.streams, streamID)
-					session.streamsMu.Unlock()
-					oldSt.Close()
-					session.streamsMu.Lock()
-				}
-				st := newMuxServerStream(streamID, session)
-				session.streams[streamID] = st
-				session.streamsMu.Unlock()
-
-				go session.handleNewStream(st, targetStr, initialData)
-
-			case MuxCmdDATA:
-				session.streamsMu.RLock()
-				st, ok := session.streams[streamID]
-				session.streamsMu.RUnlock()
-				if ok && len(payload) > 0 {
-					if len(payload) <= muxSmallPayloadCopyLimit {
-						sPtr := muxSmallBufPool.Get().(*[]byte)
-						copy(*sPtr, payload)
-						st.enqueueDataFrame(muxDataFrame{
-							data: (*sPtr)[:len(payload)],
-							bPtr: sPtr,
-							pool: muxSmallBufPool,
-						})
-					} else if isLastFrame && len(data) <= len(buf)-14 {
-						nextBPtr := cfg.BufPool.Get().(*[]byte)
-						frame := muxDataFrame{
-							data: payload,
-							bPtr: bPtr,
-							pool: cfg.BufPool,
-						}
-						bPtr = nextBPtr
-						buf = *bPtr
-						st.enqueueDataFrame(frame)
-					} else {
-						cPtr := cfg.BufPool.Get().(*[]byte)
-						cBuf := *cPtr
-						if len(payload) <= len(cBuf) {
-							copy(cBuf[:len(payload)], payload)
-							st.enqueueDataFrame(muxDataFrame{
-								data: cBuf[:len(payload)],
-								bPtr: cPtr,
-								pool: cfg.BufPool,
-							})
-						} else {
-							cfg.BufPool.Put(cPtr)
-							cp := make([]byte, len(payload))
-							copy(cp, payload)
-							st.enqueueDataFrame(muxDataFrame{data: cp})
-						}
-					}
-				}
-
-			case MuxCmdFIN:
-				session.streamsMu.RLock()
-				st, ok := session.streams[streamID]
-				session.streamsMu.RUnlock()
-				if ok {
-					st.enqueueDataFrame(muxDataFrame{data: nil})
-				}
-
-			case MuxCmdRST:
-				session.streamsMu.Lock()
-				st, ok := session.streams[streamID]
-				if ok {
-					delete(session.streams, streamID)
-				}
-				session.streamsMu.Unlock()
-				if ok {
-					st.Close()
-					if session.writer != nil {
-						session.writer.dropStream(streamID)
-					}
-				}
-			}
-		}
-	}
+	session.readLoop()
 }
 
-func (s *MuxServerSession) handleNewStream(st *MuxServerStream, targetStr string, initialData []byte) {
+func (s *muxSession) acceptStream(id uint32, payload []byte) {
+	if len(payload) < 2 || id == 0 {
+		return
+	}
+	end := 2 + int(binary.BigEndian.Uint16(payload))
+	if end > len(payload) {
+		return
+	}
+	if s.cfg.MaxConns > 0 && !tryAcquireConn(int64(s.cfg.MaxConns)) {
+		_ = s.SendFrame(id, MuxCmdRST, nil)
+		return
+	}
+	// Only the reader creates server streams. Retire a duplicate before reusing its ID.
+	s.streamsMu.RLock()
+	old := s.streams[id]
+	s.streamsMu.RUnlock()
+	if old != nil {
+		old.ResetLocal()
+	}
+	st := newMuxStream(id, s)
+	s.streamsMu.Lock()
+	s.streams[id] = st
+	s.streamsMu.Unlock()
+	go s.handleNewStream(st, string(payload[2:end]), bytes.Clone(payload[end:]))
+}
+
+func (s *muxSession) handleNewStream(st *MuxStream, targetStr string, initialData []byte) {
 	defer func() {
 		if r := recover(); r != nil {
 			logError("[SERVER-MUX] Stream %d handler recovered from panic: %v", st.id, r)
+			st.Reset()
 		}
 		st.Close()
-		s.streamsMu.Lock()
-		if s.streams[st.id] == st {
-			delete(s.streams, st.id)
-		}
-		s.streamsMu.Unlock()
-		if s.cfg != nil && s.cfg.MaxConns > 0 {
+		if s.cfg.MaxConns > 0 {
 			releaseConn()
 		}
 	}()
 
 	if serverTargetBlocked(s.cfg, targetStr) {
 		logWarn("[SERVER-MUX] Blocked local target (server-block-local): %s", targetStr)
-		s.SendFrame(st.id, MuxCmdRST, nil)
+		st.Reset()
 		return
 	}
 
 	targetConn, targetAddr, err := dialTargetFast(s.cfg, targetStr)
 	if err != nil {
 		logDebug("[SERVER-MUX] Dial %s failed: %v", targetAddr, err)
-		s.SendFrame(st.id, MuxCmdRST, nil)
+		st.Reset()
 		return
 	}
 
@@ -6166,113 +4668,172 @@ func (s *MuxServerSession) handleNewStream(st *MuxServerStream, targetStr string
 		refreshWriteDeadline(targetConn, time.Duration(s.cfg.ConnTimeout)*time.Second, &lastWriteSet)
 		if _, err := targetConn.Write(initialData); err != nil {
 			logDebug("[SERVER-MUX] Write initialData to %s failed: %v", targetAddr, err)
-			s.SendFrame(st.id, MuxCmdRST, nil)
+			st.Reset()
 			return
 		}
 		stats.AddBytes(int64(len(initialData)), 0)
-		st.addConsumed(len(initialData))
 	}
 
 	logDebug("[SERVER-MUX] Stream %d -> %s", st.id, targetStr)
 
-	var halfClosed atomic.Bool
-	go func() {
-		var lastWriteSet time.Time
-		writeTimeout := time.Duration(s.cfg.ConnTimeout) * time.Second
-		var localUp int64
-		defer func() {
-			if localUp > 0 {
-				stats.AddBytes(localUp, 0)
+	st.relayTCP(targetConn)
+}
+
+// Account traffic in batches from a single relay direction.
+type relayCounter struct {
+	up bool
+	n  int64
+}
+
+func (c *relayCounter) add(n int) {
+	c.n += int64(n)
+	if c.n >= 256*1024 {
+		c.flush()
+	}
+}
+
+func (c *relayCounter) flush() {
+	if c.n == 0 {
+		return
+	}
+	if c.up {
+		stats.AddBytes(c.n, 0)
+	} else {
+		stats.AddBytes(0, c.n)
+	}
+	c.n = 0
+}
+
+// Read directly into the buffer the writer will own. On EOF the peer may
+// still have data for us, so send FIN once and keep the receive side open.
+func (st *MuxStream) sendTCP(conn net.Conn, halfClosed *atomic.Bool) error {
+	s := st.session
+	cfg := s.cfg
+	timeout := time.Duration(cfg.ConnTimeout) * time.Second
+	var lastRead time.Time
+	count := relayCounter{up: !s.server}
+	defer count.flush()
+	const payloadStart = 14 + MuxHeaderLen
+	start, overhead := payloadStart, 0
+	if !cfg.Crypto.isXOR() {
+		start += aeadNonceSize
+		overhead = aeadOverhead
+	}
+	for {
+		ptr := cfg.BufPool.Get().(*[]byte)
+		buf := *ptr
+		size := min(st.sendGate.chunkSize(), len(buf)-payloadStart-overhead)
+		if halfClosed.Load() {
+			refreshReadDeadline(conn, timeout, &lastRead)
+		}
+		n, err := conn.Read(buf[start : start+size])
+		if n > 0 {
+			if !st.sendGate.Acquire(n, timeout) {
+				cfg.BufPool.Put(ptr)
+				return net.ErrClosed
 			}
-		}()
-		for {
-			select {
-			case <-st.closed:
+			wire := n
+			if overhead != 0 {
+				wire = cfg.Crypto.sealPrepared(buf[payloadStart:], n)
+			}
+			if e := s.queueFrame(st.id, MuxCmdDATA, ptr, cfg.BufPool, wire, st.closed); e != nil {
+				return e
+			}
+			count.add(n)
+		} else {
+			cfg.BufPool.Put(ptr)
+		}
+		if err == io.EOF {
+			st.eofSent.Store(true)
+			return s.SendFrame(st.id, MuxCmdFIN, nil)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// Either endpoint can half-close first. Only arm the reverse-direction
+// idle timeout once the first half has finished.
+func (st *MuxStream) relayTCP(conn net.Conn) {
+	s := st.session
+	timeout := time.Duration(s.cfg.ConnTimeout) * time.Second
+	var halfClosed atomic.Bool
+	done := make(chan error, 1)
+	go func() { done <- st.sendTCP(conn, &halfClosed) }()
+	count := relayCounter{up: s.server}
+	defer count.flush()
+	var refund int64
+	var lastWrite time.Time
+	var idle *time.Timer
+	var expired <-chan time.Time
+	var sent <-chan error = done
+	for {
+		select {
+		case <-st.closed:
+			return
+		case err := <-sent:
+			if err != nil {
+				st.Reset()
 				return
-			case frame, ok := <-st.writeChan:
-				if !ok || frame.data == nil {
-					if tc, ok := targetConn.(*net.TCPConn); ok {
-						_ = tc.CloseWrite()
-					}
-					if s.cfg.ConnTimeout > 0 {
-						_ = targetConn.SetReadDeadline(time.Now().Add(time.Duration(s.cfg.ConnTimeout) * time.Second))
+			}
+			sent = nil
+			if timeout > 0 {
+				idle = time.NewTimer(timeout)
+				defer idle.Stop()
+				expired = idle.C
+			}
+		case <-expired:
+			st.Reset()
+			return
+		case frame := <-st.readChan:
+			if frame.data == nil {
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				}
+				if sent != nil {
+					if timeout > 0 {
+						_ = conn.SetReadDeadline(time.Now().Add(timeout))
 						halfClosed.Store(true)
 					}
-					return
+					if err := <-sent; err != nil {
+						st.Reset()
+					}
 				}
-				data := frame.data
-				nData := len(data)
-				refreshWriteDeadline(targetConn, writeTimeout, &lastWriteSet)
-				// Receive direction (client -> target): no send-credit
-				// charge here; book consumption for WINDOW refunds instead.
-				_, err := targetConn.Write(data)
-				st.consumedBytes(nData)
-				st.addConsumed(nData)
-				frame.release()
-				if err != nil {
-					st.Close()
-					return
-				}
-				localUp += int64(nData)
-				if localUp >= 256*1024 {
-					stats.AddBytes(localUp, 0)
-					localUp = 0
-				}
-			}
-		}
-	}()
-
-	const payloadStart = 14 + MuxHeaderLen
-	var localDown int64
-	var lastReadSet time.Time
-	readTimeout := time.Duration(s.cfg.ConnTimeout) * time.Second
-	defer func() {
-		if localDown > 0 {
-			stats.AddBytes(0, localDown)
-		}
-	}()
-	for {
-		bPtr := s.cfg.BufPool.Get().(*[]byte)
-		buf := *bPtr
-		limit := s.maxDataChunkLen(len(buf))
-		if halfClosed.Load() {
-			refreshReadDeadline(targetConn, readTimeout, &lastReadSet)
-		}
-		nr, errRead := targetConn.Read(buf[payloadStart : payloadStart+limit])
-		if nr > 0 {
-			// W3 server->client send gate: credit granted by the client's
-			// WINDOW frames; unbounded until its VERSION arrived.
-			if !st.sendGate.Acquire(nr, st.closed) {
-				s.cfg.BufPool.Put(bPtr)
 				return
 			}
-			if errWrite := s.SendDataFramePreallocated(st.id, bPtr, nr); errWrite != nil {
+			n := len(frame.data)
+			refreshWriteDeadline(conn, timeout, &lastWrite)
+			_, err := conn.Write(frame.data)
+			frame.release()
+			st.consumedBytes(n)
+			if err != nil {
+				st.Reset()
 				return
 			}
-			bPtr = nil
-			localDown += int64(nr)
-			if localDown >= 256*1024 {
-				stats.AddBytes(0, localDown)
-				localDown = 0
+			count.add(n)
+			if idle != nil {
+				idle.Reset(timeout)
 			}
-		}
-		if bPtr != nil {
-			s.cfg.BufPool.Put(bPtr)
-		}
-		if errRead != nil {
-			if errRead == io.EOF {
-				st.eofSent.Store(true)
-				s.SendFrame(st.id, MuxCmdFIN, nil)
-			} else {
-				s.SendFrame(st.id, MuxCmdRST, nil)
+			if s.peerWindow.Load() != 0 {
+				refund += int64(n)
+				if refund >= muxRefundThreshold {
+					var wb [4]byte
+					binary.BigEndian.PutUint32(wb[:], uint32(refund))
+					if s.SendFrame(st.id, MuxCmdWINDOW, wb[:]) != nil {
+						st.Reset()
+						return
+					}
+					refund = 0
+				}
 			}
-			return
 		}
 	}
 }
 
 func handleConnection(conn net.Conn, cfg *Config) {
 	defer conn.Close()
+	optimizeSocket(conn, cfg)
 	if cfg.ConnTimeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(time.Duration(cfg.ConnTimeout) * time.Second))
 	}
@@ -6437,12 +4998,7 @@ func handleServer(wsConn net.Conn, cfg *Config) {
 	}
 	defer targetConn.Close()
 
-	optimizeSocket(wsConn, cfg)
 	optimizeSocket(targetConn, cfg)
-
-	// Resolve target TCPConn once for use in tight loop
-	targetTCPConn := extractTCPConn(targetConn)
-
 	logInfo("[SERVER] Connect -> %s", targetStr)
 
 	ok := okCiphered(cfg.Crypto)
@@ -6450,105 +5006,88 @@ func handleServer(wsConn net.Conn, cfg *Config) {
 		return
 	}
 
-	errCh := make(chan error, 2)
-	// Egress writes get a deadline too (M6): a client or target that stops
-	// draining must fail the write instead of wedging the relay forever.
-	writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-	wsWriter := &lockedWSWriter{w: wsConn}
+	relayWebSocket(targetConn, wsConn, br, false, cfg)
+}
 
-	// WS -> TCP (server receives masked frames from client, unmasks, writes to target)
-	// No mask generation needed here — server never masks outbound TCP data.
+// Reserve the nonce and tag around the plaintext so AEAD seals in place.
+func wsPlaintext(buf []byte, rc *Crypto) []byte {
+	if rc != nil {
+		return buf[14+aeadNonceSize : len(buf)-aeadOverhead+aeadNonceSize]
+	}
+	return buf[14:]
+}
+
+// TCP and WebSocket each have one reader. Activity in either direction
+// renews both read deadlines, but never extends a blocked write.
+func relayWebSocket(tcp, ws net.Conn, br *bufio.Reader, client bool, cfg *Config) {
+	timeout := time.Duration(cfg.ConnTimeout) * time.Second
+	writer := &lockedWSWriter{w: ws}
+	rc := relayCrypto(cfg)
+	done := make(chan struct{}, 2)
+	finish := func() { done <- struct{}{} }
+
 	go func() {
-		var err error
-		defer func() { errCh <- err }()
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		var lastDeadline time.Time
-		var lastWriteSet time.Time
-		var localUp int64 // batch counter — avoids atomic on every frame
+		defer finish()
+		b := cfg.BufPool.Get().(*[]byte)
+		defer cfg.BufPool.Put(b)
+		buf := *b
+		payload := wsPlaintext(buf, rc)
+		var prng *maskPRNG
+		if client {
+			prng = maskPool.Get().(*maskPRNG)
+			defer maskPool.Put(prng)
+		}
+		counter := relayCounter{up: client}
+		defer counter.flush()
+		var lastRead, lastWrite time.Time
 		for {
-			if deadlineThrottle(&lastDeadline) {
-				setTCPReadDeadline(wsTCPConn, cfg.ConnTimeout)
-				if localUp > 0 {
-					stats.AddBytes(localUp, 0)
-					localUp = 0
+			refreshRelayDeadlines(tcp, ws, timeout, &lastRead)
+			n, err := tcp.Read(payload)
+			if n > 0 {
+				wireLen := n
+				if rc != nil {
+					wireLen = rc.sealPrepared(buf[14:], n)
 				}
+				refreshWriteDeadline(ws, timeout, &lastWrite)
+				// Legacy 1:1 TCP data uses WS masking only, unlike MUX and UDP.
+				if writeWSData(writer, buf, wireLen, prng, nil) != nil {
+					return
+				}
+				counter.add(n)
 			}
-			data, errRead := readWSFrameInto(br, wsWriter, buf[14:], relayCrypto(cfg))
-			if errRead != nil {
-				if localUp > 0 {
-					stats.AddBytes(localUp, 0)
-				}
-				err = errRead
+			if err != nil {
 				return
 			}
-			refreshWriteDeadline(targetConn, writeTimeout, &lastWriteSet)
-			if _, errWrite := targetConn.Write(data); errWrite != nil {
-				if localUp > 0 {
-					stats.AddBytes(localUp, 0)
-				}
-				err = errWrite
-				return
-			}
-			localUp += int64(len(data))
 		}
 	}()
 
-	// TCP -> WS (server reads from target, writes unmasked WS frames to client)
 	go func() {
-		var err error
-		defer func() { errCh <- err }()
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		rc := relayCrypto(cfg)
-		readEnd := len(buf)
-		if rc != nil {
-			readEnd -= aeadOverhead
-		}
-		var lastDeadline time.Time
-		var lastWriteSet time.Time
-		var localDown int64
+		defer finish()
+		b := cfg.BufPool.Get().(*[]byte)
+		defer cfg.BufPool.Put(b)
+		counter := relayCounter{up: !client}
+		defer counter.flush()
+		reader := wsBulkReader{br: br}
+		var lastRead, lastWrite time.Time
 		for {
-			if deadlineThrottle(&lastDeadline) {
-				setTCPReadDeadline(targetTCPConn, cfg.ConnTimeout)
-				if localDown > 0 {
-					stats.AddBytes(0, localDown)
-					localDown = 0
-				}
-			}
-			nr, errRead := targetConn.Read(buf[14:readEnd])
-			if errRead != nil {
-				if localDown > 0 {
-					stats.AddBytes(0, localDown)
-				}
-				err = errRead
+			refreshRelayDeadlines(ws, tcp, timeout, &lastRead)
+			data, err := reader.next(writer, *b, rc)
+			if err != nil {
 				return
 			}
-			// Server->client frames are unmasked (masked=false) — no PRNG
-			// needed. AEAD mode seals the payload in place first (legacy
-			// XOR mode ships relay payloads as-is).
-			wireLen := nr
-			if rc != nil && nr > 0 {
-				wireLen = rc.SealRegion(buf[14:], nr)
-			}
-			refreshWriteDeadline(wsConn, writeTimeout, &lastWriteSet)
-			if errWrite := writeWSFramePreallocated(wsWriter, buf, 14, wireLen, 0x2, false); errWrite != nil {
-				if localDown > 0 {
-					stats.AddBytes(0, localDown)
-				}
-				err = errWrite
+			refreshWriteDeadline(tcp, timeout, &lastWrite)
+			n, err := tcp.Write(data)
+			counter.add(n)
+			if err != nil {
 				return
 			}
-			localDown += int64(nr)
 		}
 	}()
 
-	<-errCh
-	_ = wsConn.Close()
-	_ = targetConn.Close()
-	<-errCh
+	<-done
+	_ = ws.Close()
+	_ = tcp.Close()
+	<-done
 }
 
 // --- UDP batch reads (recvmmsg) ---
@@ -6954,80 +5493,8 @@ func handleServerUDP(wsConn net.Conn, br *bufio.Reader, wsTCPConn *net.TCPConn, 
 		}
 	}()
 
-	// UDP -> WS (Server reads responses from UDP targets and writes back as WS frames)
 	go func() {
-		var err error
-		defer func() { errCh <- err }()
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		rawBuf := *bPtr
-		batch := newUDPBatch(udpConn)
-		var lastWriteSet time.Time
-		writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-		var localDown int64
-		defer func() {
-			if localDown > 0 {
-				stats.AddBytes(0, localDown)
-			}
-		}()
-		for {
-			count, errRead := batch.read()
-			if errRead != nil {
-				err = errRead
-				return
-			}
-			for i := 0; i < count; i++ {
-				n := batch.msgs[i].N
-				raddr := batch.msgs[i].Addr.(*net.UDPAddr)
-				pkt := batch.msgs[i].Buffers[0][:n]
-				frameData := rawBuf[14:]
-				frameData[0] = 0
-				frameData[1] = 0
-				frameData[2] = 0
-				var hdrLen int
-				ip4 := raddr.IP.To4()
-				if ip4 != nil {
-					frameData[3] = 0x01
-					copy(frameData[4:8], ip4)
-					binary.BigEndian.PutUint16(frameData[8:10], uint16(raddr.Port))
-					hdrLen = 10
-				} else {
-					frameData[3] = 0x04
-					copy(frameData[4:20], raddr.IP.To16())
-					binary.BigEndian.PutUint16(frameData[20:22], uint16(raddr.Port))
-					hdrLen = 22
-				}
-				totalLen := hdrLen + n
-				maxPayload := len(rawBuf) - 14
-				if cfg.Crypto != nil && !cfg.Crypto.isXOR() {
-					maxPayload -= aeadOverhead
-				}
-				if totalLen > maxPayload {
-					continue
-				}
-				copy(frameData[hdrLen:], pkt)
-
-				wireLen := totalLen
-				if cfg.Crypto != nil {
-					if cfg.Crypto.isXOR() {
-						cfg.Crypto.TransformInPlace(frameData[:totalLen])
-					} else if totalLen > 0 {
-						wireLen = cfg.Crypto.SealRegion(rawBuf[14:], totalLen)
-					}
-				}
-
-				refreshWriteDeadline(wsConn, writeTimeout, &lastWriteSet)
-				if errWrite := writeWSFramePreallocated(wsWriter, rawBuf, 14, wireLen, 0x2, false); errWrite != nil {
-					err = errWrite
-					return
-				}
-				localDown += int64(n)
-				if localDown >= 256*1024 {
-					stats.AddBytes(0, localDown)
-					localDown = 0
-				}
-			}
-		}
+		errCh <- udpToWebSocket(udpConn, wsConn, wsWriter, nil, cfg)
 	}()
 
 	<-errCh
@@ -7099,10 +5566,7 @@ func clientUDPDatagramBlocked(cfg *Config, pkt []byte) bool {
 	}
 }
 
-// serverTargetBlocked enforces -server-block-local on server-mode dial
-// targets (opt-in; default off = behavior identical to prior releases).
-// Without it, a server — especially with -allow-open — dials anything the
-// client asks, including the server's own loopback and LAN.
+// serverTargetBlocked checks server-side target restrictions before dialing.
 func serverTargetBlocked(cfg *Config, target string) bool {
 	if cfg == nil || !cfg.ServerBlockLocal || target == "" {
 		return false
@@ -7119,10 +5583,6 @@ func splitHostOrDefaultPort(hostPort string) (string, string, error) {
 		return net.SplitHostPort(hostPort)
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(hostPort, "["), "]"), "80", nil
-}
-
-func dialUpstreamPooledWS(cfg *Config) (*PooledConn, *net.TCPConn, error) {
-	return dialUpstreamPooledWSMode(cfg, true)
 }
 
 func dialUpstreamPooledWSMode(cfg *Config, allowPool bool) (*PooledConn, *net.TCPConn, error) {
@@ -7195,12 +5655,36 @@ func dialUpstreamPooledWSMode(cfg *Config, allowPool bool) (*PooledConn, *net.TC
 	return pooled, wsTCPConn, nil
 }
 
-func dialUpstreamWS(cfg *Config) (net.Conn, *bufio.Reader, *net.TCPConn, error) {
-	pooled, wsTCPConn, err := dialUpstreamPooledWS(cfg)
-	if err != nil {
-		return nil, nil, nil, err
+// A pooled socket can expire before the first target frame. Only retry
+// that socket, once, on a fresh connection before sending any user data.
+func openWSTunnel(cfg *Config, target string) (net.Conn, *bufio.Reader, *net.TCPConn, error) {
+	for allowPool := true; ; allowPool = false {
+		p, tcp, err := dialUpstreamPooledWSMode(cfg, allowPool)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		ws := p.wsConn
+		if cfg.ConnTimeout > 0 {
+			_ = ws.SetDeadline(time.Now().Add(time.Duration(cfg.ConnTimeout) * time.Second))
+		}
+		payload := cfg.Crypto.sealFrame([]byte(target + "\n"))
+		if err = writeWSFrame(ws, payload, 0x2, true); err == nil {
+			var reply []byte
+			reply, err = readWSFrame(p.br, ws, cfg.Crypto)
+			if err == nil {
+				if bytes.HasPrefix(reply, []byte("OK")) {
+					_ = ws.SetDeadline(time.Time{})
+					return ws, p.br, tcp, nil
+				}
+				err = errors.New("upstream rejected tunnel")
+			}
+		}
+		_ = ws.Close()
+		if !allowPool || !p.fromPool {
+			return nil, nil, nil, err
+		}
+		logDebug("[CLIENT] Pooled connection failed, retrying fresh dial: %v", err)
 	}
-	return pooled.wsConn, pooled.br, wsTCPConn, nil
 }
 
 func handleClientUDP(localConn net.Conn, cfg *Config) {
@@ -7240,29 +5724,12 @@ func handleClientUDP(localConn net.Conn, cfg *Config) {
 		return
 	}
 
-	wsConn, br, wsTCPConn, err := dialUpstreamWS(cfg)
+	wsConn, br, wsTCPConn, err := openWSTunnel(cfg, "UDP")
 	if err != nil {
-		logError("[UDP] Upstream dial failed: %v", err)
+		logError("[UDP] Upstream failed: %v", err)
 		return
 	}
 	defer wsConn.Close()
-
-	targetPayload := []byte("UDP\n")
-	targetPayload = cfg.Crypto.sealFrame(targetPayload)
-	if err := writeWSFrame(wsConn, targetPayload, 0x2, true); err != nil {
-		return
-	}
-
-	setTCPReadDeadline(wsTCPConn, cfg.ConnTimeout)
-	okFrame, err := readWSFrame(br, wsConn, cfg.Crypto)
-	if err != nil {
-		logError("[UDP] Read OK failed: %v", err)
-		return
-	}
-	if !strings.HasPrefix(string(okFrame), "OK") {
-		logError("[UDP] Auth rejected by server")
-		return
-	}
 
 	logInfo("[UDP] Tunnel established on port %d", boundAddr.Port)
 
@@ -7270,59 +5737,8 @@ func handleClientUDP(localConn net.Conn, cfg *Config) {
 	errCh := make(chan error, 2)
 	wsWriter := &lockedWSWriter{w: wsConn}
 
-	// UDP -> WS (Client sends UDP packets to udpListener, forward as WS frames)
 	go func() {
-		var err error
-		defer func() { errCh <- err }()
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		prng := maskPool.Get().(*maskPRNG)
-		defer maskPool.Put(prng)
-		batch := newUDPBatch(udpListener)
-		var lastWriteSet time.Time
-		writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-		var localUp int64
-		defer func() {
-			if localUp > 0 {
-				stats.AddBytes(localUp, 0)
-			}
-		}()
-		for {
-			count, errRead := batch.read()
-			if errRead != nil {
-				err = errRead
-				return
-			}
-			for i := 0; i < count; i++ {
-				n := batch.msgs[i].N
-				pkt := batch.msgs[i].Buffers[0][:n]
-				if clientUDPDatagramBlocked(cfg, pkt) {
-					logWarn("[CLIENT-UDP] Blocked local UDP datagram")
-					continue
-				}
-				updateClientUDPAddr(&clientUDPAddr, batch.msgs[i].Addr.(*net.UDPAddr))
-				copy(buf[14:], pkt)
-				wireLen := n
-				if cfg.Crypto != nil {
-					if cfg.Crypto.isXOR() {
-						cfg.Crypto.TransformInPlace(buf[14 : 14+n])
-					} else if n > 0 {
-						wireLen = cfg.Crypto.SealRegion(buf[14:], n)
-					}
-				}
-				refreshWriteDeadline(wsConn, writeTimeout, &lastWriteSet)
-				if errWrite := writeWSFramePreallocatedFast(wsWriter, buf, 14, wireLen, 0x2, prng); errWrite != nil {
-					err = errWrite
-					return
-				}
-				localUp += int64(n)
-				if localUp >= 256*1024 {
-					stats.AddBytes(localUp, 0)
-					localUp = 0
-				}
-			}
-		}
+		errCh <- udpToWebSocket(udpListener, wsConn, wsWriter, &clientUDPAddr, cfg)
 	}()
 
 	// WS -> UDP (Server sends WS frames back, unmask, write to client's UDP address)
@@ -7358,28 +5774,83 @@ func handleClientUDP(localConn net.Conn, cfg *Config) {
 		}
 	}()
 
-	// Monitor liveness: terminate UDP immediately when local TCP closes or tunnel errors
-	tcpDone := make(chan struct{})
+	// The SOCKS5 control socket owns the association.
 	go func() {
-		var dummy [1]byte
-		for {
-			_, err := localConn.Read(dummy[:])
-			if err != nil {
-				break
-			}
-		}
-		close(tcpDone)
+		_, err := io.Copy(io.Discard, localConn)
+		errCh <- err
 	}()
-
-	select {
-	case <-tcpDone:
-	case <-errCh:
-	}
-
+	<-errCh
 	udpListener.Close()
 	wsConn.Close()
 	localConn.Close()
 	<-errCh
+	<-errCh
+}
+
+// On the client the UDP datagram already contains a SOCKS5 header. On
+// the server prepend the response source address before sealing it.
+func udpToWebSocket(udp *net.UDPConn, ws net.Conn, writer io.Writer, clientAddr *atomic.Pointer[net.UDPAddr], cfg *Config) error {
+	b := cfg.BufPool.Get().(*[]byte)
+	defer cfg.BufPool.Put(b)
+	buf := *b
+	rc := relayCrypto(cfg)
+	payload := wsPlaintext(buf, rc)
+	xor := cfg.Crypto.xorOnly()
+	var prng *maskPRNG
+	if clientAddr != nil {
+		prng = maskPool.Get().(*maskPRNG)
+		defer maskPool.Put(prng)
+	}
+	counter := relayCounter{up: clientAddr != nil}
+	defer counter.flush()
+	batch := newUDPBatch(udp)
+	timeout := time.Duration(cfg.ConnTimeout) * time.Second
+	var lastRead, lastWrite time.Time
+	for {
+		count, err := batch.read()
+		if err != nil {
+			return err
+		}
+		for i := 0; i < count; i++ {
+			msg := &batch.msgs[i]
+			pkt := msg.Buffers[0][:msg.N]
+			addr := msg.Addr.(*net.UDPAddr)
+			off := 0
+			if clientAddr != nil {
+				if clientUDPDatagramBlocked(cfg, pkt) {
+					logWarn("[CLIENT-UDP] Blocked local UDP datagram")
+					continue
+				}
+				updateClientUDPAddr(clientAddr, addr)
+			} else {
+				clear(payload[:3])
+				if ip := addr.IP.To4(); ip != nil {
+					payload[3] = 0x01
+					copy(payload[4:8], ip)
+					off = 10
+				} else {
+					payload[3] = 0x04
+					copy(payload[4:20], addr.IP.To16())
+					off = 22
+				}
+				binary.BigEndian.PutUint16(payload[off-2:off], uint16(addr.Port))
+			}
+			wireLen := off + len(pkt)
+			if wireLen > len(payload) {
+				continue
+			}
+			copy(payload[off:], pkt)
+			if rc != nil {
+				wireLen = rc.sealPrepared(buf[14:], wireLen)
+			}
+			refreshReadDeadline(ws, timeout, &lastRead)
+			refreshWriteDeadline(ws, timeout, &lastWrite)
+			if err := writeWSData(writer, buf, wireLen, prng, xor); err != nil {
+				return err
+			}
+			counter.add(len(pkt))
+		}
+	}
 }
 
 type preReader struct {
@@ -7397,6 +5868,76 @@ func (pr *preReader) Read(p []byte) (int, error) {
 	return pr.r.Read(p)
 }
 
+// Read through the blank line, keeping bytes already received after CONNECT.
+// All returned bytes must outlive the pooled header buffer.
+func readHTTPProxy(conn io.Reader, prefix []byte, pool *sync.Pool) (host, port string, response, initial []byte) {
+	ptr := pool.Get().(*[]byte)
+	defer pool.Put(ptr)
+	buf := *ptr
+	n := copy(buf, prefix)
+	var end int
+	for {
+		if i := bytes.Index(buf[:n], []byte("\r\n\r\n")); i >= 0 {
+			end = i + 4
+			break
+		}
+		if i := bytes.Index(buf[:n], []byte("\n\n")); i >= 0 {
+			end = i + 2
+			break
+		}
+		if n == len(buf) {
+			return
+		}
+		got, err := conn.Read(buf[n:])
+		n += got
+		if got == 0 || (err != nil && err != io.EOF) {
+			return
+		}
+	}
+	first, headers, _ := bytes.Cut(buf[:end], []byte("\n"))
+	method, rest, ok := bytes.Cut(first, []byte(" "))
+	if !ok {
+		return
+	}
+	target, _, _ := bytes.Cut(rest, []byte(" "))
+	addr := string(target)
+	if bytes.Equal(method, []byte("CONNECT")) {
+		if strings.Contains(addr, ":") {
+			var err error
+			host, port, err = net.SplitHostPort(addr)
+			if err != nil {
+				return "", "", nil, nil
+			}
+		} else {
+			host, port = addr, "443"
+		}
+		return host, port, http200Resp, append([]byte(nil), buf[end:n]...)
+	}
+
+	if u, err := url.Parse(addr); err == nil && u.Host != "" {
+		addr = u.Host
+	} else {
+		addr = ""
+		for len(headers) > 0 {
+			var line []byte
+			line, headers, _ = bytes.Cut(headers, []byte("\n"))
+			name, value, ok := bytes.Cut(line, []byte(":"))
+			if ok && bytes.EqualFold(name, []byte("Host")) {
+				addr = string(bytes.TrimSpace(value))
+				break
+			}
+		}
+	}
+	if addr == "" {
+		return
+	}
+	host, port, err := splitHostOrDefaultPort(addr)
+	if err != nil {
+		return "", "", nil, nil
+	}
+	return host, port, nil, bytes.Clone(buf[:n])
+}
+
 // --- Client Mode ---
 func handleClient(localConn net.Conn, cfg *Config) {
 	var stackBuf [256]byte
@@ -7408,10 +5949,10 @@ func handleClient(localConn net.Conn, cfg *Config) {
 	pr := preReader{r: localConn, buf: stackBuf[:nr], pos: 1}
 	var targetHost string
 	var targetPort string
-	var initialPayload []byte
+	var response, initialPayload []byte
 
-	ver := stackBuf[0]
-	if ver == 0x05 {
+	if stackBuf[0] == 0x05 {
+		response = socks5OKResp
 		// SOCKS5: read greeting methods from pre-buffer with zero syscalls
 		var nmBuf [1]byte
 		if _, err := io.ReadFull(&pr, nmBuf[:]); err != nil {
@@ -7440,41 +5981,7 @@ func handleClient(localConn net.Conn, cfg *Config) {
 		cmd := reqHead[1]
 		atyp := reqHead[3]
 
-		if cmd == 0x03 {
-			// SOCKS5 UDP ASSOCIATE: strictly check all read errors to avoid processing truncated requests
-			if atyp == 0x01 {
-				var ipBuf [4]byte
-				if _, err := io.ReadFull(&pr, ipBuf[:]); err != nil {
-					return
-				}
-			} else if atyp == 0x03 {
-				var lenBuf [1]byte
-				if _, err := io.ReadFull(&pr, lenBuf[:]); err != nil {
-					return
-				}
-				domainBuf := make([]byte, int(lenBuf[0]))
-				if _, err := io.ReadFull(&pr, domainBuf); err != nil {
-					return
-				}
-			} else if atyp == 0x04 {
-				var ipBuf [16]byte
-				if _, err := io.ReadFull(&pr, ipBuf[:]); err != nil {
-					return
-				}
-			} else {
-				return
-			}
-			var portBuf [2]byte
-			if _, err := io.ReadFull(&pr, portBuf[:]); err != nil {
-				return
-			}
-
-			_ = localConn.SetDeadline(time.Time{})
-			handleClientUDP(localConn, cfg)
-			return
-		}
-
-		if cmd != 0x01 {
+		if cmd != 0x01 && cmd != 0x03 {
 			// RFC 1928 §6: reply with "command not supported" (0x07) so the
 			// client fails fast instead of hanging waiting for a response.
 			localConn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -7503,10 +6010,17 @@ func handleClient(localConn net.Conn, cfg *Config) {
 				return
 			}
 			targetHost = net.IP(ipBuf[:]).String()
+		} else {
+			return
 		}
 
 		var portBuf [2]byte
 		if _, err := io.ReadFull(&pr, portBuf[:]); err != nil {
+			return
+		}
+		if cmd == 0x03 {
+			_ = localConn.SetDeadline(time.Time{})
+			handleClientUDP(localConn, cfg)
 			return
 		}
 		portVal := binary.BigEndian.Uint16(portBuf[:])
@@ -7520,135 +6034,7 @@ func handleClient(localConn net.Conn, cfg *Config) {
 			copy(initialPayload, rem)
 		}
 	} else {
-		// HTTP Proxy: read full request header handling TCP fragmentation
-		restPtr := cfg.HeaderBufPool.Get().(*[]byte)
-		restBuf := *restPtr
-		totalRead := copy(restBuf, stackBuf[:nr])
-
-		for {
-			if bytes.Contains(restBuf[:totalRead], []byte("\r\n\r\n")) ||
-				bytes.Contains(restBuf[:totalRead], []byte("\n\n")) {
-				break
-			}
-			if totalRead >= len(restBuf) {
-				cfg.HeaderBufPool.Put(restPtr)
-				return
-			}
-			n, readErr := localConn.Read(restBuf[totalRead:])
-			if n > 0 {
-				totalRead += n
-			}
-			if readErr != nil {
-				if totalRead <= 1 {
-					cfg.HeaderBufPool.Put(restPtr)
-					return
-				}
-				break
-			}
-		}
-
-		headerBytes := restBuf[:totalRead]
-		firstLineEnd := bytes.Index(headerBytes, crlfB)
-		if firstLineEnd < 0 {
-			firstLineEnd = bytes.IndexByte(headerBytes, '\n')
-			if firstLineEnd < 0 {
-				cfg.HeaderBufPool.Put(restPtr)
-				return
-			}
-		}
-		firstLine := headerBytes[:firstLineEnd]
-		sp1 := bytes.IndexByte(firstLine, ' ')
-		if sp1 < 0 {
-			cfg.HeaderBufPool.Put(restPtr)
-			return
-		}
-		rest := firstLine[sp1+1:]
-		sp2 := bytes.IndexByte(rest, ' ')
-		var urlBytes []byte
-		if sp2 >= 0 {
-			urlBytes = rest[:sp2]
-		} else {
-			urlBytes = rest
-		}
-
-		var method string
-		methodBytes := firstLine[:sp1]
-		if bytes.Equal(methodBytes, []byte("GET")) {
-			method = "GET"
-		} else if bytes.Equal(methodBytes, []byte("CONNECT")) {
-			method = "CONNECT"
-		} else if bytes.Equal(methodBytes, []byte("POST")) {
-			method = "POST"
-		} else if bytes.Equal(methodBytes, []byte("PUT")) {
-			method = "PUT"
-		} else if bytes.Equal(methodBytes, []byte("DELETE")) {
-			method = "DELETE"
-		} else if bytes.Equal(methodBytes, []byte("HEAD")) {
-			method = "HEAD"
-		} else if bytes.Equal(methodBytes, []byte("OPTIONS")) {
-			method = "OPTIONS"
-		} else if bytes.Equal(methodBytes, []byte("PATCH")) {
-			method = "PATCH"
-		} else {
-			method = string(methodBytes)
-		}
-		urlPart := string(urlBytes)
-
-		if method == "CONNECT" {
-			if strings.Contains(urlPart, ":") {
-				h, p, splitErr := net.SplitHostPort(urlPart)
-				if splitErr != nil {
-					cfg.HeaderBufPool.Put(restPtr)
-					return
-				}
-				targetHost = h
-				targetPort = p
-			} else {
-				targetHost = urlPart
-				targetPort = "443"
-			}
-			cfg.HeaderBufPool.Put(restPtr)
-			initialPayload = nil
-		} else {
-			fullData := make([]byte, totalRead)
-			copy(fullData, headerBytes)
-			cfg.HeaderBufPool.Put(restPtr)
-			initialPayload = fullData
-
-			u, err := url.Parse(urlPart)
-			if err == nil && u.Host != "" {
-				h, p, splitErr := splitHostOrDefaultPort(u.Host)
-				if splitErr != nil {
-					return
-				}
-				targetHost = h
-				targetPort = p
-			} else {
-				// Search Host header at byte level
-				searchData := fullData[firstLineEnd+1:]
-				for len(searchData) > 0 {
-					lineEnd := bytes.Index(searchData, crlfB)
-					var line []byte
-					if lineEnd < 0 {
-						line = searchData
-						searchData = nil
-					} else {
-						line = searchData[:lineEnd]
-						searchData = searchData[lineEnd+2:]
-					}
-					if len(line) > 5 && indexFold(line[:5], "host:") == 0 {
-						val := strings.TrimSpace(string(line[5:]))
-						h, p, splitErr := splitHostOrDefaultPort(val)
-						if splitErr != nil {
-							return
-						}
-						targetHost = h
-						targetPort = p
-						break
-					}
-				}
-			}
-		}
+		targetHost, targetPort, response, initialPayload = readHTTPProxy(localConn, stackBuf[:nr], cfg.HeaderBufPool)
 	}
 
 	if targetHost == "" {
@@ -7665,89 +6051,25 @@ func handleClient(localConn net.Conn, cfg *Config) {
 
 	// If QUIC upstream is configured, relay via QUIC (no downgrade to cleartext WS)
 	if cfg.IsQUICUpstream && cfg.QUICPool != nil {
-		relayQUICClient(localConn, ver, initialPayload, targetAddr, cfg)
+		relayQUICClient(localConn, response, initialPayload, targetAddr, cfg)
 		return
 	}
 
 	if cfg.Mux && cfg.MuxPool != nil {
-		if relayMuxClient(localConn, ver, initialPayload, targetAddr, cfg) {
+		if relayMuxClient(localConn, response, initialPayload, targetAddr, cfg) {
 			return
 		}
 	}
 
-	// Connect Upstream WS (use pre-parsed URL from startup)
-	pooledConn, wsTCPConn, err := dialUpstreamPooledWS(cfg)
+	wsConn, br, _, err := openWSTunnel(cfg, targetAddr)
 	if err != nil {
 		logError("Upstream fail: %v", err)
 		return
 	}
+	defer wsConn.Close()
 
-	optimizeSocket(localConn, cfg)
-	localTCPConn := extractTCPConn(localConn)
-
-	targetPayload := []byte(targetAddr + "\n")
-	targetPayload = cfg.Crypto.sealFrame(targetPayload)
-	var wsConn net.Conn
-	var br *bufio.Reader
-	if err := writeWSFrame(pooledConn.wsConn, targetPayload, 0x2, true); err != nil {
-		pooledConn.wsConn.Close()
-		// If pooled connection failed, retry once with a fresh direct dial
-		if pooledConn.fromPool {
-			logDebug("[CLIENT] Pooled connection write failed, retrying fresh dial...")
-			freshPooled, freshTCP, dialErr := dialUpstreamPooledWSMode(cfg, false)
-			if dialErr != nil {
-				logError("Upstream fresh retry fail: %v", dialErr)
-				return
-			}
-			pooledConn = freshPooled
-			wsTCPConn = freshTCP
-			if err := writeWSFrame(pooledConn.wsConn, targetPayload, 0x2, true); err != nil {
-				pooledConn.wsConn.Close()
-				return
-			}
-		} else {
-			return
-		}
-	}
-
-	setTCPReadDeadline(wsTCPConn, cfg.ConnTimeout)
-	okFrame, err := readWSFrame(pooledConn.br, pooledConn.wsConn, cfg.Crypto)
-	if err != nil || !strings.HasPrefix(string(okFrame), "OK") {
-		pooledConn.wsConn.Close()
-		if pooledConn.fromPool {
-			logDebug("[CLIENT] Pooled connection auth/read failed (%v), retrying fresh dial...", err)
-			freshPooled, freshTCP, dialErr := dialUpstreamPooledWSMode(cfg, false)
-			if dialErr != nil {
-				logError("Upstream fresh retry fail: %v", dialErr)
-				return
-			}
-			pooledConn = freshPooled
-			wsTCPConn = freshTCP
-			if err := writeWSFrame(pooledConn.wsConn, targetPayload, 0x2, true); err != nil {
-				pooledConn.wsConn.Close()
-				return
-			}
-			setTCPReadDeadline(wsTCPConn, cfg.ConnTimeout)
-			okFrame, err = readWSFrame(pooledConn.br, pooledConn.wsConn, cfg.Crypto)
-		}
-		if err != nil {
-			logError("Read OK failed: %v", err)
-			return
-		}
-		if !strings.HasPrefix(string(okFrame), "OK") {
-			logError("Auth rejected by server")
-			return
-		}
-	}
-	wsConn = pooledConn.wsConn
-	br = pooledConn.br
-
-	if ver == 0x05 {
-		if _, err := localConn.Write(socks5OKResp); err != nil {
-			return
-		}
-	} else if initialPayload == nil {
-		if _, err := localConn.Write(http200Resp); err != nil {
+	if response != nil {
+		if _, err := localConn.Write(response); err != nil {
 			return
 		}
 	}
@@ -7755,119 +6077,15 @@ func handleClient(localConn net.Conn, cfg *Config) {
 	if initialPayload != nil {
 		outInitial := initialPayload
 		if rc := relayCrypto(cfg); rc != nil {
-			outInitial = rc.sealFrame(append([]byte(nil), initialPayload...))
+			outInitial = rc.sealFrame(initialPayload)
 		}
 		if err := writeWSFrame(wsConn, outInitial, 0x2, true); err != nil {
 			return
 		}
 	}
 
-	logInfo("[CLIENT] Tunnel -> %s:%s", targetHost, targetPort)
-
-	errCh := make(chan error, 2)
-	// Egress writes get a deadline too (M6): a server that stops reading
-	// (or a local app that stops draining) must fail, not wedge us.
-	writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-	wsWriter := &lockedWSWriter{w: wsConn}
-
-	// Local -> WS (UPLOAD) — client-to-server frames must be masked (RFC 6455)
-	// Use per-goroutine maskPRNG from pool to avoid crypto/rand syscall per frame.
-	go func() {
-		var err error
-		defer func() { errCh <- err }()
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		rc := relayCrypto(cfg)
-		readEnd := len(buf)
-		if rc != nil {
-			readEnd -= aeadOverhead
-		}
-		prng := maskPool.Get().(*maskPRNG)
-		defer maskPool.Put(prng)
-		var lastDeadline time.Time
-		var lastWriteSet time.Time
-		var localUp int64
-		for {
-			if deadlineThrottle(&lastDeadline) {
-				setTCPReadDeadline(localTCPConn, cfg.ConnTimeout)
-				if localUp > 0 {
-					stats.AddBytes(localUp, 0)
-					localUp = 0
-				}
-			}
-			nr, errRead := localConn.Read(buf[14:readEnd])
-			if errRead != nil {
-				if localUp > 0 {
-					stats.AddBytes(localUp, 0)
-				}
-				err = errRead
-				return
-			}
-
-			// Client->server frames are masked; AEAD mode seals the
-			// payload in place first (legacy XOR ships relay payloads as-is).
-			wireLen := nr
-			if rc != nil && nr > 0 {
-				wireLen = rc.SealRegion(buf[14:], nr)
-			}
-			refreshWriteDeadline(wsConn, writeTimeout, &lastWriteSet)
-			if errWrite := writeWSFramePreallocatedFast(wsWriter, buf, 14, wireLen, 0x2, prng); errWrite != nil {
-				if localUp > 0 {
-					stats.AddBytes(localUp, 0)
-				}
-				err = errWrite
-				return
-			}
-			localUp += int64(nr)
-		}
-	}()
-
-	// WS -> Local (DOWNLOAD) — server frames are unmasked, no mask generation needed
-	go func() {
-		var err error
-		defer func() { errCh <- err }()
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		var lastDeadline time.Time
-		var lastWriteSet time.Time
-		var localDown int64
-		for {
-			if deadlineThrottle(&lastDeadline) {
-				setTCPReadDeadline(wsTCPConn, cfg.ConnTimeout)
-				if localDown > 0 {
-					stats.AddBytes(0, localDown)
-					localDown = 0
-				}
-			}
-			data, errRead := readWSFrameInto(br, wsWriter, buf[14:], relayCrypto(cfg))
-			if errRead != nil {
-				if localDown > 0 {
-					stats.AddBytes(0, localDown)
-				}
-				err = errRead
-				return
-			}
-
-			// Write coalescing: try to write data immediately
-			// For download direction, we write as-is since data comes from WebSocket frames
-			refreshWriteDeadline(localConn, writeTimeout, &lastWriteSet)
-			if _, errWrite := localConn.Write(data); errWrite != nil {
-				if localDown > 0 {
-					stats.AddBytes(0, localDown)
-				}
-				err = errWrite
-				return
-			}
-			localDown += int64(len(data))
-		}
-	}()
-
-	<-errCh
-	_ = localConn.Close()
-	_ = wsConn.Close()
-	<-errCh
+	logInfo("[CLIENT] Tunnel -> %s", targetAddr)
+	relayWebSocket(localConn, wsConn, br, true, cfg)
 }
 
 // wsGUID is the WebSocket magic GUID per RFC 6455.
@@ -8042,13 +6260,13 @@ func startQUICServer(listenAddr string, cfg *Config, shutdown <-chan struct{}) {
 		logError("[QUIC-SERVER] Failed to bind UDP %s: %v", listenAddr, err)
 		return
 	}
+	defer udpConn.Close()
 	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
 	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 
 	listener, err := quic.Listen(udpConn, tlsConf, defaultQUICConfig())
 	if err != nil {
 		logError("[QUIC-SERVER] quic.Listen on %s err: %v", listenAddr, err)
-		udpConn.Close()
 		return
 	}
 	logInfo("[QUIC-SERVER] Listening on UDP %s (QUIC Mode)", listenAddr)
@@ -8084,7 +6302,7 @@ func handleQUICConnection(qConn quic.Connection, cfg *Config) {
 		}
 		if !tryAcquireConn(int64(cfg.MaxConns)) {
 			logWarn("[QUIC-SERVER] MaxConns (%d) reached, rejecting stream", cfg.MaxConns)
-			_ = stream.Close()
+			closeQUICStream(stream)
 			continue
 		}
 
@@ -8131,19 +6349,19 @@ func readBoundedLine(br *bufio.Reader, maxLen int) (string, error) {
 	return string(buf), nil
 }
 
-func handleQUICStream(stream quic.Stream, cfg *Config) {
-	defer func() {
+// Call only after the relay has joined both directions. quic-go forbids
+// Close during a Write or after CancelWrite.
+func closeQUICStream(stream quic.Stream) {
+	stream.CancelRead(0)
+	if stream.Context().Err() == nil {
 		_ = stream.Close()
-		stream.CancelRead(0)
-	}()
+	}
+}
 
+func handleQUICStream(stream quic.Stream, cfg *Config) {
+	defer closeQUICStream(stream)
 	br := getBufioReader(stream)
-	brReleased := false
-	defer func() {
-		if !brReleased {
-			putBufioReader(br)
-		}
-	}()
+	defer putBufioReader(br)
 	streamTimeout := time.Duration(cfg.ConnTimeout) * time.Second
 	if cfg.ConnTimeout > 0 {
 		_ = stream.SetReadDeadline(time.Now().Add(streamTimeout))
@@ -8164,9 +6382,7 @@ func handleQUICStream(stream quic.Stream, cfg *Config) {
 		targetStr = clean
 	}
 
-	switch classifyServerTarget(targetStr) {
-	case 'u':
-		brReleased = true
+	if classifyServerTarget(targetStr) == 'u' {
 		handleQUICServerUDP(stream, br, cfg)
 		return
 	}
@@ -8192,112 +6408,79 @@ func handleQUICStream(stream quic.Stream, cfg *Config) {
 
 	logDebug("[QUIC-SERVER] Stream %d -> %s", stream.StreamID(), targetStr)
 
-	errCh := make(chan error, 2)
-	// Egress writes get a deadline too (M6): a wedged peer must fail the
-	// write instead of pinning the relay goroutine forever.
-	writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
+	relayQUICTCP(targetConn, stream, br, cfg, false)
+}
 
-	brReleased = true
-	// Stream -> Target
-	go func() {
-		defer putBufioReader(br)
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		var lastWriteSet time.Time
-		var lastReadSet time.Time
-		var localUp int64
-		defer func() {
-			if localUp > 0 {
-				stats.AddBytes(localUp, 0)
-			}
-		}()
-		for {
-			refreshReadDeadline(stream, writeTimeout, &lastReadSet)
-			nr, errRead := br.Read(buf)
-			if nr > 0 {
-				refreshWriteDeadline(targetConn, writeTimeout, &lastWriteSet)
-				if _, errWrite := targetConn.Write(buf[:nr]); errWrite != nil {
-					errCh <- errWrite
-					return
-				}
-				localUp += int64(nr)
-				if localUp >= 256*1024 {
-					stats.AddBytes(localUp, 0)
-					localUp = 0
-				}
-			}
-			if errRead != nil {
-				if tc, ok := targetConn.(*net.TCPConn); ok {
-					_ = tc.CloseWrite()
-				}
-				if cfg.ConnTimeout > 0 {
-					_ = targetConn.SetReadDeadline(time.Now().Add(time.Duration(cfg.ConnTimeout) * time.Second))
-				}
-				if errRead == io.EOF {
-					errCh <- nil
-				} else {
-					errCh <- errRead
-				}
-				return
-			}
-		}
-	}()
-
-	// Target -> Stream
-	go func() {
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		var lastWriteSet time.Time
-		var lastReadSet time.Time
-		var localDown int64
-		defer func() {
-			if localDown > 0 {
-				stats.AddBytes(0, localDown)
-			}
-		}()
-		for {
-			refreshReadDeadline(targetConn, writeTimeout, &lastReadSet)
-			nr, errRead := targetConn.Read(buf)
-			if nr > 0 {
-				refreshWriteDeadline(stream, writeTimeout, &lastWriteSet)
-				if _, errWrite := stream.Write(buf[:nr]); errWrite != nil {
-					errCh <- errWrite
-					return
-				}
-				localDown += int64(nr)
-				if localDown >= 256*1024 {
-					stats.AddBytes(0, localDown)
-					localDown = 0
-				}
-			}
-			if errRead != nil {
-				if errRead == io.EOF {
-					_ = stream.Close()
-					errCh <- nil
-				} else {
-					stream.CancelRead(0)
-					errCh <- errRead
-				}
-				return
-			}
-		}
-	}()
-
-	if err1 := <-errCh; err1 == nil {
-		<-errCh
+// Each pump owns its buffer. Join both before returning the handshake
+// reader to the pool, including when the other pump fails mid-transfer.
+func relayQUICTCP(tcp net.Conn, stream quic.Stream, br *bufio.Reader, cfg *Config, client bool) {
+	type writeEnd interface {
+		io.Writer
+		writeDeadlineSetter
 	}
+	type result struct {
+		toQUIC bool
+		err    error
+	}
+	timeout := time.Duration(cfg.ConnTimeout) * time.Second
+	done := make(chan result, 2)
+	pump := func(src io.Reader, dst writeEnd, toQUIC bool) {
+		var err error
+		defer func() { done <- result{toQUIC, err} }()
+		bPtr := cfg.BufPool.Get().(*[]byte)
+		defer cfg.BufPool.Put(bPtr)
+		buf := *bPtr
+		counter := relayCounter{up: client == toQUIC}
+		defer counter.flush()
+		var lastRead, lastWrite time.Time
+		for {
+			refreshRelayDeadlines(tcp, stream, timeout, &lastRead)
+			n, readErr := src.Read(buf)
+			if n > 0 {
+				refreshWriteDeadline(dst, timeout, &lastWrite)
+				written, writeErr := dst.Write(buf[:n])
+				counter.add(written)
+				if writeErr != nil {
+					err = writeErr
+					return
+				}
+			}
+			if readErr != nil {
+				if readErr != io.EOF {
+					err = readErr
+				}
+				return
+			}
+		}
+	}
+
+	go pump(tcp, stream, true)
+	go pump(br, tcp, false)
+	first := <-done
+	if first.err == nil {
+		// Forward FIN while the other direction drains or continues sending.
+		if first.toQUIC {
+			first.err = stream.Close()
+		} else if tc, ok := tcp.(*net.TCPConn); ok {
+			first.err = tc.CloseWrite()
+		}
+	}
+	if first.err != nil {
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		_ = tcp.Close()
+	} else if timeout > 0 {
+		deadline := time.Now().Add(timeout)
+		if first.toQUIC {
+			_ = stream.SetReadDeadline(deadline)
+		} else {
+			_ = tcp.SetReadDeadline(deadline)
+		}
+	}
+	<-done
 }
 
 func handleQUICServerUDP(stream quic.Stream, br *bufio.Reader, cfg *Config) {
-	brReleased := false
-	defer func() {
-		if !brReleased {
-			putBufioReader(br)
-		}
-	}()
-
 	if _, err := stream.Write([]byte("OK\n")); err != nil {
 		return
 	}
@@ -8307,15 +6490,12 @@ func handleQUICServerUDP(stream quic.Stream, br *bufio.Reader, cfg *Config) {
 		logError("[QUIC-UDP] ListenUDP err: %v", err)
 		return
 	}
-	defer udpConn.Close()
 
 	errCh := make(chan error, 2)
 	readTimeout := time.Duration(cfg.ConnTimeout) * time.Second
 
-	brReleased = true
 	// Stream -> UDP
 	go func() {
-		defer putBufioReader(br)
 		bPtr := cfg.BufPool.Get().(*[]byte)
 		defer cfg.BufPool.Put(bPtr)
 		buf := *bPtr
@@ -8414,12 +6594,8 @@ func handleQUICServerUDP(stream quic.Stream, br *bufio.Reader, cfg *Config) {
 		var lastWriteSet time.Time
 		var lastReadSet time.Time
 		writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-		var localDown int64
-		defer func() {
-			if localDown > 0 {
-				stats.AddBytes(0, localDown)
-			}
-		}()
+		counter := relayCounter{up: false}
+		defer counter.flush()
 		for {
 			count, errRead := batch.read()
 			if errRead != nil {
@@ -8447,7 +6623,7 @@ func handleQUICServerUDP(stream quic.Stream, br *bufio.Reader, cfg *Config) {
 					binary.BigEndian.PutUint16(hdr[20:22], uint16(raddr.Port))
 					hdrLen = 22
 				}
-				if n > len(hdr)-hdrLen {
+				if n > len(hdr)-hdrLen || n+hdrLen > 65535 {
 					continue // oversized datagram; cannot fit the frame
 				}
 				copy(hdr[hdrLen:], batch.msgs[i].Buffers[0][:n])
@@ -8458,18 +6634,14 @@ func handleQUICServerUDP(stream quic.Stream, br *bufio.Reader, cfg *Config) {
 					errCh <- errWrite
 					return
 				}
-				localDown += int64(n)
-				if localDown >= 256*1024 {
-					stats.AddBytes(0, localDown)
-					localDown = 0
-				}
+				counter.add(n)
 			}
 		}
 	}()
 
 	<-errCh
-	_ = stream.Close()
 	stream.CancelRead(0)
+	stream.CancelWrite(0)
 	_ = udpConn.Close()
 	<-errCh
 }
@@ -8555,7 +6727,9 @@ func NewQUICClientPool(cfg *Config) (*QUICClientPool, error) {
 func (p *QUICClientPool) removeConnLocked(conn quic.Connection) {
 	for i, c := range p.conns {
 		if c == conn {
-			p.conns = append(p.conns[:i], p.conns[i+1:]...)
+			copy(p.conns[i:], p.conns[i+1:])
+			p.conns[len(p.conns)-1] = nil
+			p.conns = p.conns[:len(p.conns)-1]
 			return
 		}
 	}
@@ -8585,8 +6759,11 @@ func (p *QUICClientPool) GetStream() (quic.Stream, error) {
 				return stream, nil
 			}
 
-			// OpenStreamSync failed on this connection: drop it to avoid a
-			// leak and try another (or dial) on the next loop iteration.
+			// A caller timing out while waiting for stream capacity must not
+			// tear down the connection shared by other streams.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			_ = conn.CloseWithError(0x01, "stream open failed")
 			p.mu.Lock()
 			p.removeConnLocked(conn)
@@ -8634,66 +6811,38 @@ func (p *QUICClientPool) maybeTopUp() {
 	go func() {
 		topCtx, cancel := context.WithTimeout(context.Background(), time.Duration(p.cfg.ConnTimeout)*time.Second)
 		defer cancel()
-		newConn, err := p.dialConn(topCtx)
-
-		p.mu.Lock()
-		p.dialing = nil
-		switch {
-		case err != nil:
-			// transient dial failure: leave the pool as-is
-		case p.closed:
-			if newConn != nil {
-				_ = newConn.CloseWithError(0, "client closed")
-			}
-		default:
-			p.conns = append(p.conns, newConn)
-		}
-		close(dialingCh)
-		p.mu.Unlock()
+		conn, err := p.dialConn(topCtx)
+		_ = p.finishDial(dialingCh, conn, err)
 	}()
 }
 
 func (p *QUICClientPool) dialAndOpenStream(ctx context.Context, dialingCh chan struct{}) (quic.Stream, error) {
-	var newConn quic.Connection
+	conn, err := p.dialConn(ctx)
 	var stream quic.Stream
-	var dialErr error
-
-	defer func() {
-		p.mu.Lock()
-		if dialErr != nil || stream == nil {
-			if newConn != nil {
-				_ = newConn.CloseWithError(0x01, "stream open failed")
-			}
-		} else if !p.closed {
-			p.conns = append(p.conns, newConn)
-		} else {
-			// Pool was closed while dialing
-			if newConn != nil {
-				_ = newConn.CloseWithError(0, "client closed")
-			}
-			if stream != nil {
-				_ = stream.Close()
-				stream = nil
-			}
-			dialErr = errors.New("quic client pool closed")
-		}
-		p.dialing = nil
-		close(dialingCh)
-		p.mu.Unlock()
-	}()
-
-	newConn, dialErr = p.dialConn(ctx)
-	if dialErr != nil {
-		return nil, dialErr
+	if err == nil {
+		stream, err = conn.OpenStreamSync(ctx)
 	}
-
-	// OpenStreamSync on the newly established connection outside lock
-	stream, dialErr = newConn.OpenStreamSync(ctx)
-	if dialErr != nil {
-		return nil, dialErr
+	if err = p.finishDial(dialingCh, conn, err); err != nil {
+		return nil, err
 	}
-
 	return stream, nil
+}
+
+func (p *QUICClientPool) finishDial(dialingCh chan struct{}, conn quic.Connection, err error) error {
+	p.mu.Lock()
+	if p.closed {
+		err = errors.New("quic client pool closed")
+	}
+	if err == nil {
+		p.conns = append(p.conns, conn)
+	}
+	p.dialing = nil
+	close(dialingCh)
+	p.mu.Unlock()
+	if err != nil && conn != nil {
+		_ = conn.CloseWithError(0, "dial canceled")
+	}
+	return err
 }
 
 // dialConn performs DNS resolution, UDP socket bind (4MB kernel buffers)
@@ -8719,21 +6868,24 @@ func (p *QUICClientPool) dialConn(ctx context.Context) (quic.Connection, error) 
 		udpConn.Close()
 		return nil, dialErr
 	}
+	// quic.Dial borrows the supplied socket for the life of this connection.
+	context.AfterFunc(newConn.Context(), func() { _ = udpConn.Close() })
 	return newConn, nil
 }
 
 func (p *QUICClientPool) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.closed = true
-	for _, c := range p.conns {
-		c.CloseWithError(0, "client closed")
-	}
+	conns := p.conns
 	p.conns = nil
+	p.mu.Unlock()
+	for _, c := range conns {
+		_ = c.CloseWithError(0, "client closed")
+	}
 }
 
 // relayQUICClient relays a client TCP connection through QUIC tunnel.
-func relayQUICClient(localConn net.Conn, ver byte, initialPayload []byte, targetAddr string, cfg *Config) bool {
+func relayQUICClient(localConn net.Conn, response, initialPayload []byte, targetAddr string, cfg *Config) bool {
 	if cfg.QUICPool == nil {
 		return false
 	}
@@ -8743,10 +6895,7 @@ func relayQUICClient(localConn net.Conn, ver byte, initialPayload []byte, target
 		logError("[CLIENT-QUIC] GetStream failed: %v", err)
 		return false
 	}
-	defer func() {
-		_ = stream.Close()
-		stream.CancelRead(0)
-	}()
+	defer closeQUICStream(stream)
 
 	header := targetAddr
 	if cfg.Key != "" {
@@ -8781,111 +6930,13 @@ func relayQUICClient(localConn net.Conn, ver byte, initialPayload []byte, target
 	}
 	_ = stream.SetReadDeadline(time.Time{})
 
-	if ver == 0x05 {
-		if _, err := localConn.Write(socks5OKResp); err != nil {
-			return true
-		}
-	} else if initialPayload == nil {
-		if _, err := localConn.Write(http200Resp); err != nil {
+	if response != nil {
+		if _, err := localConn.Write(response); err != nil {
 			return true
 		}
 	}
 
-	errCh := make(chan error, 2)
-	// Egress writes get a deadline too (M6): a wedged peer must fail the
-	// write instead of pinning the relay goroutine forever.
-
-	go func() {
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		var lastWriteSet time.Time
-		var lastReadSet time.Time
-		var localUp int64
-		defer func() {
-			if localUp > 0 {
-				stats.AddBytes(localUp, 0)
-			}
-		}()
-		for {
-			refreshReadDeadline(localConn, writeTimeout, &lastReadSet)
-			nr, errRead := localConn.Read(buf)
-			if nr > 0 {
-				refreshWriteDeadline(stream, writeTimeout, &lastWriteSet)
-				if _, errWrite := stream.Write(buf[:nr]); errWrite != nil {
-					errCh <- errWrite
-					return
-				}
-				localUp += int64(nr)
-				if localUp >= 256*1024 {
-					stats.AddBytes(localUp, 0)
-					localUp = 0
-				}
-			}
-			if errRead != nil {
-				if errRead == io.EOF {
-					_ = stream.Close()
-					if cfg.ConnTimeout > 0 {
-						_ = stream.SetReadDeadline(time.Now().Add(writeTimeout))
-					}
-					errCh <- nil
-				} else {
-					stream.CancelWrite(0)
-					errCh <- errRead
-				}
-				return
-			}
-		}
-	}()
-
-	go func() {
-		bPtr := cfg.BufPool.Get().(*[]byte)
-		defer cfg.BufPool.Put(bPtr)
-		buf := *bPtr
-		var lastWriteSet time.Time
-		var lastReadSet time.Time
-		var localDown int64
-		defer func() {
-			if localDown > 0 {
-				stats.AddBytes(0, localDown)
-			}
-		}()
-		for {
-			refreshReadDeadline(stream, writeTimeout, &lastReadSet)
-			nr, errRead := br.Read(buf)
-			if nr > 0 {
-				refreshWriteDeadline(localConn, writeTimeout, &lastWriteSet)
-				if _, errWrite := localConn.Write(buf[:nr]); errWrite != nil {
-					errCh <- errWrite
-					return
-				}
-				localDown += int64(nr)
-				if localDown >= 256*1024 {
-					stats.AddBytes(0, localDown)
-					localDown = 0
-				}
-			}
-			if errRead != nil {
-				if errRead == io.EOF {
-					if tc, ok := localConn.(*net.TCPConn); ok {
-						_ = tc.CloseWrite()
-					}
-					if cfg.ConnTimeout > 0 {
-						_ = localConn.SetReadDeadline(time.Now().Add(time.Duration(cfg.ConnTimeout) * time.Second))
-					}
-					errCh <- nil
-				} else {
-					errCh <- errRead
-				}
-				return
-			}
-		}
-	}()
-
-	if err1 := <-errCh; err1 == nil {
-		<-errCh
-	}
-	localConn.Close()
+	relayQUICTCP(localConn, stream, br, cfg, true)
 	return true
 }
 
@@ -8895,10 +6946,7 @@ func handleClientUDPQUIC(localConn net.Conn, boundAddr *net.UDPAddr, udpListener
 		logError("[CLIENT-QUIC-UDP] GetStream failed: %v", err)
 		return
 	}
-	defer func() {
-		_ = stream.Close()
-		stream.CancelRead(0)
-	}()
+	defer closeQUICStream(stream)
 
 	header := "UDP"
 	if cfg.Key != "" {
@@ -8926,7 +6974,7 @@ func handleClientUDPQUIC(localConn net.Conn, boundAddr *net.UDPAddr, udpListener
 	logInfo("[CLIENT-QUIC-UDP] Tunnel established on port %d", boundAddr.Port)
 
 	var clientUDPAddr atomic.Pointer[net.UDPAddr]
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 
 	go func() {
 		bPtr := cfg.BufPool.Get().(*[]byte)
@@ -8935,12 +6983,8 @@ func handleClientUDPQUIC(localConn net.Conn, boundAddr *net.UDPAddr, udpListener
 		batch := newUDPBatch(udpListener)
 		var lastWriteSet time.Time
 		var lastReadSet time.Time
-		var localUp int64
-		defer func() {
-			if localUp > 0 {
-				stats.AddBytes(localUp, 0)
-			}
-		}()
+		counter := relayCounter{up: true}
+		defer counter.flush()
 		for {
 			count, errRead := batch.read()
 			if errRead != nil {
@@ -8965,11 +7009,7 @@ func handleClientUDPQUIC(localConn net.Conn, boundAddr *net.UDPAddr, udpListener
 					errCh <- errWrite
 					return
 				}
-				localUp += int64(n)
-				if localUp >= 256*1024 {
-					stats.AddBytes(localUp, 0)
-					localUp = 0
-				}
+				counter.add(n)
 			}
 		}
 	}()
@@ -9009,26 +7049,16 @@ func handleClientUDPQUIC(localConn net.Conn, boundAddr *net.UDPAddr, udpListener
 		}
 	}()
 
-	tcpDone := make(chan struct{})
 	go func() {
-		var dummy [1]byte
-		for {
-			_, err := localConn.Read(dummy[:])
-			if err != nil {
-				break
-			}
-		}
-		close(tcpDone)
+		_, err := io.Copy(io.Discard, localConn)
+		errCh <- err
 	}()
 
-	select {
-	case <-tcpDone:
-	case <-errCh:
-	}
-
-	udpListener.Close()
-	_ = stream.Close()
+	<-errCh
 	stream.CancelRead(0)
-	localConn.Close()
+	stream.CancelWrite(0)
+	_ = udpListener.Close()
+	_ = localConn.Close()
+	<-errCh
 	<-errCh
 }
