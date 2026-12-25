@@ -1,4 +1,4 @@
-# GoWay v1.8.38 maintenance notes
+# GoWay v1.8.39 maintenance notes
 
 ## MANDATORY standing rule — forward-only optimization (every AI, every change)
 
@@ -59,12 +59,12 @@ Add entries at the top of section 3. Record version and release status, affected
 
 ---
 
-## 2. Current GoWay v1.8.38 architecture
+## 2. Current GoWay v1.8.39 architecture
 
 ### 2.1 Repository Layout
 | File | Role |
 | :--- | :--- |
-| `goway.go` | Complete single-file implementation of GoWay client, server, MUX v2 engine, QUIC/WS transports, DNS resolver, crypto, and TUI (`Version = "1.8.38"`). |
+| `goway.go` | Complete single-file implementation of GoWay client, server, MUX v2 engine, QUIC/WS transports, DNS resolver, crypto, and TUI (`Version = "1.8.39"`). |
 | `relay_test.go` | Regression tests for WebSocket framing, MUX flow control, HTTP parsing and TCP half-close. |
 | `cmd/bench/main.go` | Interleaved A/B runner with optional `-fixed-client` or `-fixed-server`. The historical `up_mbps` and `down_mbps` fields report decimal MB/s. |
 | `default.pgo` | Production CPU Profile-Guided Optimization profile automatically consumed by `go build`. |
@@ -122,6 +122,47 @@ At startup (`initAdaptiveMemoryProfile`), GoWay detects memory via `GOWAY_MEM_MI
 ---
 
 ## 3. Chronological Relay Log
+
+### v1.8.39 (2026-12-25) — WebSocket framing alignment, half-close, QUIC & code cleanup
+
+Built with Go 1.26.0 on Windows amd64. Main source size fell from 7,064 to 6,665 lines (−399 lines), and the stripped Windows binary shrank from 7,307,776 to 7,187,456 bytes (−120,320 bytes). All wire formats, authentication, SSRF/local-address filters, and RushWay v0.0.83+ parity are preserved.
+
+- **`wsBulkReader` & `readWSFrameIntoFused`:** Fixed the 4-byte masked header and 28-byte AEAD length shortfall (`r.hint` previously guessed `len(data)+10`), enabled the zero-copy direct socket read fast path for all frames `>= 4 KiB` (including 16-bit `126` frames), prevented small interleaved `WINDOW`/control frames from clobbering `r.hint`, and bypassed `bufio.Reader` on split reads once bulk mode is active. Inlined `parseWSHeader`.
+- **`MuxStream.queuedBytes`:** Converted `queuedBytes` to `atomic.Int64` so `consumedBytes` in `relayTCP` is lock-free and no longer contends with `muxSession.readLoop` on `bufMu` per frame.
+- **`relayWebSocket` (1:1 Non-MUX):** Added bidirectional half-close forwarding (WebSocket Close `0x8` on TCP EOF, `CloseWrite` on WS Close) so half-closed uploads no longer truncate responses.
+- **`relayQUICTCP`, `defaultQUICConfig` & `QUICClientPool`:** Eliminated per-Read `quic-go` timer churn during full-duplex transfer by keeping `stream` read deadline zero until half-close (while TCP deadlines bound idle flows), bound native `udp4` sockets for IPv4 QUIC upstreams, scaled Balanced/High-BDP QUIC windows to `8/32/64 MiB`, and constructed self-signed TLS certs directly without PEM round-tripping.
+- **Code cleanup:** Unified `dialUpstreamWS` (fixing sticky TLS+UA profile matching on fallback IPs), deduplicated `resolveServerUDPPacket`, `packSOCKS5UDPHeader`, `openQUICStream`, logger emission, DNS cache storage, and TUI/banner formatting; removed unused `Config.TUI`, `Config.TLSBase`, `BrowserProfile.IsMobile`, `getTerminalSize`, redundant `4 MiB` QUIC socket buffer calls, and unnecessary startup TCP probes when `-fakehost` is unset. Regenerated `default.pgo` from merged Server+Client MUX and QUIC CPU profiles.
+- **Verification:** `go vet ./...`, all 5 unit/end-to-end tests in `relay_test.go` (covering WS MUX XOR/AEAD, WS Non-MUX half-close, QUIC pinned TCP/UDP, HTTP parsing, and `BlockLocal`/`ServerBlockLocal`), and cross-compilation for `windows/amd64`, `linux/amd64`, and `linux/arm` (`GOARM=7`) all passed.
+
+#### Sustained full-duplex vs v1.8.38 (10 alternating pairs, 15/15 passed)
+
+| Streams | Up MB/s | Down MB/s | CPU s | Peak MiB | Setup ms | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 599.96 → 633.98 (+8.4%, 9/10) | 572.77 → 562.68 (+0.6%) | 32.37 → 19.96 (−14.2%, 8/10) | 56.11 → 114.56 | 114.86 → 115.53 | 1 IMPROVED, 4 NOISE |
+| 8 | 646.62 → 739.34 (+5.6%) | 643.58 → 727.65 (+5.3%) | 34.23 → 37.23 | 77.10 → 117.47 | 116.13 → 117.07 | 5 NOISE |
+| 32 | 693.03 → 641.17 | 703.72 → 638.24 | 38.94 → 35.96 (−10.4%) | 178.22 → 146.05 (−21.0%) | 116.02 → 113.28 (−3.8%, 8/10) | 5 NOISE |
+
+#### Independent Server-Only & Client-Only vs v1.8.38 (5 alternating pairs, 1s warmup / 3s measure)
+
+| Upgraded endpoint | 1 stream up/down (MB/s) | 8 streams up/down (MB/s) | 32 streams up/down (MB/s) | Regressions |
+| --- | --- | --- | --- | --- |
+| Server only (`-fixed-client`) | 546.47 / 533.56 → 587.61 / 545.70 | 648.22 / 636.85 → 627.75 / 636.72 | 649.25 / 652.83 → 642.88 / 624.95 | 0 / 15 |
+| Client only (`-fixed-server`) | 594.08 / 552.98 → 606.14 / 574.14 | 636.58 / 659.81 → 645.92 / 622.23 | 639.66 / 630.99 → 642.76 / 637.85 | 0 / 15 |
+
+#### Standing-rule baseline comparison vs v1.8.11 (5 alternating pairs, 1s warmup / 3s measure)
+
+| Streams | Up MB/s | Down MB/s | CPU s | Peak MiB | Regressions |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 282.44 → 595.40 (+114.9%) | 509.01 → 572.77 (+17.0%) | 14.89 → 15.77 | 67.84 → 58.52 (−7.8%) | 0 / 5 |
+| 8 | 446.01 → 661.21 (+54.8%) | 632.58 → 652.67 (+3.2%) | 19.06 → 17.47 (−5.1%) | 141.37 → 75.32 (−48.6%) | 0 / 5 |
+| 32 | 432.00 → 664.36 (+57.6%) | 578.28 → 678.61 (+17.3%) | 19.38 → 19.23 | 212.98 → 177.36 (−16.7%) | 0 / 5 |
+
+#### Additional transports vs v1.8.38 (3 alternating pairs, 0.5s warmup / 2s measure)
+
+- **WS Non-MUX (`-mux=false`):** c1 `185.24 / 298.92 → 211.71 / 321.04 MB/s` (RSS `20.85 → 18.93 MiB`), c8 `729.31 / 770.23 → 750.24 / 781.90 MB/s` (RSS `31.21 → 29.11 MiB`).
+- **QUIC (`quic://`):** c1 `55.04 / 57.64 → 58.19 / 58.91 MB/s` (RSS `34.59 → 33.19 MiB`), c8 `59.57 / 61.47 → 61.97 / 62.07 MB/s` (RSS `39.49 → 37.58 MiB`).
+
+---
 
 ### v1.8.38 (2026-12-19) — Client and server forwarding
 

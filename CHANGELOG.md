@@ -4,6 +4,39 @@
 
 > **⛔ Standing rule (2026-09-23, permanent): all Goway changes must be forward optimizations; reverse (regressive) changes are never allowed.** Ship only with same-machine medians vs baseline **v1.8.11** showing no metric regressed beyond noise (c1/c8/c32, CPU, RSS; n≥5; `rushway/scripts/w2_bench.ps1`), numbers recorded in `goway/AI_HANDOFF.md`. Otherwise tune, default-off gate, or revert. All AI taking over must read `goway/AI_HANDOFF.md` first. 详细规则见 `goway/AI_HANDOFF.md` 顶部。
 
+## [v1.8.39] - 2026-12-25
+
+[下载 v1.8.39](https://github.com/CFM503/way/releases/tag/v1.8.39) · Windows amd64、Debian 12 amd64、OpenWrt ARMv7
+
+本版优化独立服务端与独立客户端的大带宽转发效率，补齐 1:1 WebSocket 半关闭语义，清理无用与重复代码并更新 PGO 画像；15 项配对性能检查全部通过（0 回退）。
+
+### 转发与协议优化
+
+- 修复 `wsBulkReader` 在服务端读取客户端掩码帧（少读 4 字节）及 AEAD 模式（少读 28 字节）时反复回退 `bufio.Reader` 的问题；将零拷贝直读扩展至全部 `>= 4 KiB` 帧（含 16 位长度帧），避免 `WINDOW` 等小帧覆盖长度提示，并内联 `parseWSHeader`。
+- 将 `MuxStream.queuedBytes` 改为无锁原子计数，消除 MUX 收发协程间每帧 `bufMu` 竞争。
+- 为 1:1 Non-MUX `relayWebSocket` 补充双向半关闭转发（TCP `EOF` 发送 WebSocket Close `0x8`，收到 `0x8` 执行 `CloseWrite`），避免先关闭写端导致对端回包被截断。
+- 优化 QUIC 转发路径：全双工期间取消 `stream.Read` 每帧定时器开销（半关闭后启用，空闲流由 TCP 超时兜底），IPv4 上游改用原生 `udp4` 套接字，Balanced/High-BDP 窗口提升至 `8/32/64 MiB`，自签名证书直接构造移除 `encoding/pem` 编解码。
+
+### 代码精简与测试
+
+- 合并重复的 WebSocket 拨号流程（修复 `-fakehost` 回退 IP 时 TLS 与 UA 指纹不匹配的问题），抽取公共 UDP 解析/封装、QUIC 流握手、日志与 DNS 缓存写入辅助函数；清理无用字段与未配置 `-fakehost` 时的冗余启动 TCP 探测。
+- 主源码 `goway/goway.go` 从 7,064 行缩减至 6,665 行（−399 行）；Windows 产物从 7,307,776 字节降至 7,187,456 字节（−120 KB），Debian 12 与 OpenWrt ARMv7 产物分别缩减 102 KB 与 131 KB。
+- 新增 `TestEndToEndForwardingAndSecurity` 端到端回归测试，覆盖 WS MUX（XOR/AEAD）、WS Non-MUX 半关闭、QUIC 证书固定（TCP/UDP）及 `BlockLocal`/`ServerBlockLocal` 拦截边界；重新采集多协议合并 `default.pgo`。
+
+### 性能对比
+
+Windows 本机通过 SOCKS5 与 WebSocket MUX 全双工收发数据。与 v1.8.38 相比，10 组配对测试 15/15 全部通过（0 回退）：
+
+| 场景 | 并发 | 上传中位数 | 下载中位数 | 关键变化 |
+| --- | ---: | ---: | ---: | --- |
+| 双端 vs v1.8.38（n=10） | 1 | 599.96 → 633.98 MB/s | 572.77 → 562.68 MB/s | 上传 +8.4%（9/10，IMPROVED），CPU −14.2%（8/10） |
+| 双端 vs v1.8.38（n=10） | 8 / 32 | 646.62 → 739.34 / 693.03 → 641.17 MB/s | 643.58 → 727.65 / 703.72 → 638.24 MB/s | c32 峰值内存 −21.0%，建连 −3.8% |
+| 仅升级服务端（n=5） | 1 | 546.47 → 587.61 MB/s | 533.56 → 545.70 MB/s | 0/15 回退（约 4.7 / 4.4 Gbit/s） |
+| 仅升级客户端（n=5） | 1 | 594.08 → 606.14 MB/s | 552.98 → 574.14 MB/s | 0/15 回退（约 4.85 / 4.59 Gbit/s） |
+| 双端 vs v1.8.11 基线（n=5） | 1 / 8 / 32 | +114.9% / +54.8% / +57.6% | +17.0% / +3.2% / +17.3% | c8 内存 −48.6%，c32 内存 −16.7%，0/15 回退 |
+
+- **Non-MUX 与 QUIC**：WS Non-MUX c1 上传 `185.24 → 211.71 MB/s`、c8 `750.24 / 781.90 MB/s`；QUIC c1 `55.04 / 57.64 → 58.19 / 58.91 MB/s`、c8 `59.57 / 61.47 → 61.97 / 62.07 MB/s`，内存均有所下降。详细数据见 [AI_HANDOFF.md](goway/AI_HANDOFF.md)。
+
 ## [v1.8.38] - 2026-12-19
 
 [下载 v1.8.38](https://github.com/CFM503/way/releases/tag/v1.8.38) · Windows amd64、Debian 12 amd64、OpenWrt ARMv7

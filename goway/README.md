@@ -1,8 +1,8 @@
-# GoWay v1.8.38
+# GoWay v1.8.39
 
 同一个程序可作为服务端或客户端运行。客户端在一个端口接收 HTTP 和 SOCKS5 请求，通过 WebSocket 或 QUIC 隧道转发。SOCKS5 支持 TCP 和 UDP。
 
-[下载 v1.8.38](https://github.com/CFM503/way/releases/tag/v1.8.38) · [更新日志](../CHANGELOG.md) · [单端升级测试](AI_HANDOFF.md#one-endpoint-at-a-time)
+[下载 v1.8.39](https://github.com/CFM503/way/releases/tag/v1.8.39) · [更新日志](../CHANGELOG.md) · [单端升级测试](AI_HANDOFF.md#independent-server-only--client-only-vs-v1838-5-alternating-pairs-1s-warmup--3s-measure)
 
 ## 快速开始
 

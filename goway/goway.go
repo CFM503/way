@@ -29,7 +29,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -59,7 +58,7 @@ import (
 // ============================================================================
 // GOWAY 版本号定义 (发布新版本时在此修改)
 // ============================================================================
-const Version = "1.8.38"
+const Version = "1.8.39"
 
 const (
 	// MaxWSFrameSize matches the largest frame the sender side can build
@@ -176,15 +175,8 @@ func tryAcquireConn(max int64) bool {
 }
 
 func releaseConn() {
-	for {
-		cur := atomic.LoadInt64(&stats.activeConns)
-		if cur <= 0 {
-			atomic.StoreInt64(&stats.activeConns, 0)
-			return
-		}
-		if atomic.CompareAndSwapInt64(&stats.activeConns, cur, cur-1) {
-			return
-		}
+	if atomic.AddInt64(&stats.activeConns, -1) < 0 {
+		atomic.StoreInt64(&stats.activeConns, 0)
 	}
 }
 
@@ -228,10 +220,6 @@ var (
 		return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
 	}()
 )
-
-func getTerminalSize() (width int, height int) {
-	return 80, 24
-}
 
 func addTuiLog(line string) {
 	tuiLogMu.Lock()
@@ -371,21 +359,19 @@ func formatBytes(bytes int64) string {
 	return fmt.Sprintf("%.2f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
+func pickStr(cond bool, t, f string) string {
+	if cond {
+		return t
+	}
+	return f
+}
+
 func drawTUI(cfg *Config) {
-	termWidth, termHeight := getTerminalSize()
-
-	boxWidth := termWidth - 2
-	if boxWidth < 50 {
-		boxWidth = 50
-	}
-	if boxWidth > 110 {
-		boxWidth = 110
-	}
-
+	const termWidth, termHeight = 80, 24
+	boxWidth := min(max(termWidth-2, 50), 110)
 	innerWidth := boxWidth - 4
 	colWidth := innerWidth / 2
 
-	// Cache border strings (avoid strings.Repeat every 500ms)
 	if cfg.TUIBorderWidth != boxWidth {
 		hLine := strings.Repeat("─", boxWidth-2)
 		cfg.TUIBorderTop = "┌" + hLine + "┐\n"
@@ -395,118 +381,53 @@ func drawTUI(cfg *Config) {
 	}
 
 	var buf bytes.Buffer
-	buf.Grow(boxWidth * (termHeight + 2)) // pre-allocate for full screen
+	buf.Grow(boxWidth * (termHeight + 2))
 	buf.WriteString("\033[H\033[J")
-
-	// Top Border
 	buf.WriteString(cfg.TUIBorderTop)
 
-	// Title — use spaces slice instead of strings.Repeat
 	title := "GOWAY Proxy Dashboard (v" + Version + ")"
-	pad := (boxWidth - 2 - len(title)) / 2
-	if pad < 0 {
-		pad = 0
-	}
-	rpad := boxWidth - 2 - pad - len(title)
-	buf.WriteString("│")
-	if pad > 0 && pad <= len(spaces) {
-		buf.WriteString(spaces[:pad])
-	}
-	buf.WriteString(AnsiCyan + title + AnsiReset)
-	if rpad > 0 && rpad <= len(spaces) {
-		buf.WriteString(spaces[:rpad])
-	}
-	buf.WriteString("│\n")
+	pad := max(0, (boxWidth-2-len(title))/2)
+	rpad := max(0, boxWidth-2-pad-len(title))
+	buf.WriteString("│" + spaces[:min(pad, len(spaces))] + AnsiCyan + title + AnsiReset + spaces[:min(rpad, len(spaces))] + "│\n")
 	buf.WriteString(cfg.TUIBorderMid)
 
-	// Config Panel
-	mode := "Server"
-	if cfg.Upstream != "" {
-		mode = "Client (HTTP + SOCKS5)"
-	}
-	modeCol := AnsiGreen + mode + AnsiReset
-	if cfg.Upstream == "" {
-		modeCol = AnsiYellow + mode + AnsiReset
-	}
-	maxConnVal := fmt.Sprintf("%d", cfg.MaxConns)
-	drawTuiRow(&buf, formatTwoColumns("Mode:      ", modeCol, "Max Conns:   ", maxConnVal, colWidth), boxWidth)
+	isClient := cfg.Upstream != ""
+	modeCol := pickStr(isClient, AnsiGreen+"Client (HTTP + SOCKS5)"+AnsiReset, AnsiYellow+"Server"+AnsiReset)
+	drawTuiRow(&buf, formatTwoColumns("Mode:      ", modeCol, "Max Conns:   ", strconv.Itoa(cfg.MaxConns), colWidth), boxWidth)
 
 	listenVal := fmt.Sprintf("%s:%d", cfg.ProxyHost, cfg.ProxyPort)
 	timeoutVal := fmt.Sprintf("%ds", cfg.ConnTimeout)
 	drawTuiRow(&buf, formatTwoColumns("Listen:    ", AnsiYellow+listenVal+AnsiReset, "Timeout:     ", AnsiYellow+timeoutVal+AnsiReset, colWidth), boxWidth)
 
-	upstreamVal := "N/A"
-	if cfg.Upstream != "" {
-		upstreamVal = cfg.Upstream
-	}
-	blockLocalVal := "Disabled"
-	blockLocalCol := AnsiRed + blockLocalVal + AnsiReset
-	if (cfg.Upstream != "" && cfg.BlockLocal) || (cfg.Upstream == "" && cfg.ServerBlockLocal) {
-		blockLocalVal = "Enabled"
-		blockLocalCol = AnsiGreen + blockLocalVal + AnsiReset
-	}
+	upstreamVal := pickStr(isClient, cfg.Upstream, "N/A")
+	blockLocalOn := (isClient && cfg.BlockLocal) || (!isClient && cfg.ServerBlockLocal)
+	blockLocalCol := pickStr(blockLocalOn, AnsiGreen+"Enabled"+AnsiReset, AnsiRed+"Disabled"+AnsiReset)
 	drawTuiRow(&buf, formatTwoColumns("Upstream:  ", AnsiMagenta+upstreamVal+AnsiReset, "Block Local: ", blockLocalCol, colWidth), boxWidth)
 
-	var sslVerifyStr string
-	if cfg.Upstream != "" {
-		if cfg.VerifySSL {
-			sslVerifyStr = AnsiGreen + "Enabled" + AnsiReset
-		} else {
-			sslVerifyStr = AnsiRed + "Disabled (Insecure)" + AnsiReset
-		}
-	} else {
-		sslVerifyStr = AnsiGrey + "N/A" + AnsiReset
+	sslVerifyStr := AnsiGrey + "N/A" + AnsiReset
+	if isClient {
+		sslVerifyStr = pickStr(cfg.VerifySSL, AnsiGreen+"Enabled"+AnsiReset, AnsiRed+"Disabled (Insecure)"+AnsiReset)
 	}
-
-	var authStr string
+	authStr := pickStr(isClient, AnsiYellow+"Disabled"+AnsiReset, AnsiRed+"DISABLED (Open Proxy!)"+AnsiReset)
 	if cfg.Crypto != nil {
-		if !cfg.Crypto.isXOR() {
-			authStr = AnsiGreen + "Enabled (AEAD)" + AnsiReset
-		} else {
-			authStr = AnsiGreen + "Enabled (XOR)" + AnsiReset
-		}
-	} else if cfg.Upstream == "" {
-		authStr = AnsiRed + "DISABLED (Open Proxy!)" + AnsiReset
-	} else {
-		authStr = AnsiYellow + "Disabled" + AnsiReset
+		authStr = pickStr(cfg.Crypto.isXOR(), AnsiGreen+"Enabled (XOR)"+AnsiReset, AnsiGreen+"Enabled (AEAD)"+AnsiReset)
 	}
 	drawTuiRow(&buf, formatTwoColumns("Auth:      ", authStr, "SSL Verify:  ", sslVerifyStr, colWidth), boxWidth)
 
-	var dnsStr string
+	dnsStr := AnsiYellow + "System Default" + AnsiReset
 	if cfg.Resolver != nil && cfg.Resolver.serverIP != "" {
 		dnsStr = AnsiGreen + "Remote: " + cfg.Resolver.serverIP + AnsiReset
-	} else {
-		dnsStr = AnsiYellow + "System Default" + AnsiReset
 	}
-	var levelStr string
-	switch globalLogLevel {
-	case DEBUG:
-		levelStr = AnsiCyan + "DEBUG" + AnsiReset
-	case INFO:
-		levelStr = AnsiGreen + "INFO" + AnsiReset
-	case WARN:
-		levelStr = AnsiYellow + "WARN" + AnsiReset
-	case ERROR:
-		levelStr = AnsiRed + "ERROR" + AnsiReset
-	}
-	drawTuiRow(&buf, formatTwoColumns("DNS:       ", dnsStr, "Log Level:   ", levelStr, colWidth), boxWidth)
+	levelNames := [...]string{AnsiCyan + "DEBUG" + AnsiReset, AnsiGreen + "INFO" + AnsiReset, AnsiYellow + "WARN" + AnsiReset, AnsiRed + "ERROR" + AnsiReset}
+	drawTuiRow(&buf, formatTwoColumns("DNS:       ", dnsStr, "Log Level:   ", levelNames[min(max(int(globalLogLevel), 0), 3)], colWidth), boxWidth)
 
-	bufKB := cfg.BufferSize / 1024
-	bufInfo := fmt.Sprintf("%d KB", bufKB)
+	bufInfo := fmt.Sprintf("%d KB", cfg.BufferSize/1024)
 	if cfg.SocketBuffer > 0 {
 		bufInfo += fmt.Sprintf(" (Socket: %d KB)", cfg.SocketBuffer)
 	}
-
-	ndVal := AnsiGreen + "On" + AnsiReset
-	if cfg.NoTcpNoDelay {
-		ndVal = AnsiRed + "Off" + AnsiReset
-	}
-	kaVal := AnsiGreen + "On" + AnsiReset
-	if cfg.NoTcpKeepAlive {
-		kaVal = AnsiRed + "Off" + AnsiReset
-	}
-	tcpSettings := fmt.Sprintf("NoDelay:%s KeepAlive:%s", ndVal, kaVal)
-	drawTuiRow(&buf, formatTwoColumns("Buffer:    ", bufInfo, "TCP Settings:", tcpSettings, colWidth), boxWidth)
+	ndVal := pickStr(cfg.NoTcpNoDelay, AnsiRed+"Off"+AnsiReset, AnsiGreen+"On"+AnsiReset)
+	kaVal := pickStr(cfg.NoTcpKeepAlive, AnsiRed+"Off"+AnsiReset, AnsiGreen+"On"+AnsiReset)
+	drawTuiRow(&buf, formatTwoColumns("Buffer:    ", bufInfo, "TCP Settings:", fmt.Sprintf("NoDelay:%s KeepAlive:%s", ndVal, kaVal), colWidth), boxWidth)
 
 	configLines := 6
 	if cfg.FakeHost != "" {
@@ -786,7 +707,6 @@ type Config struct {
 	MaxConns         int
 	BlockLocal       bool
 	AllowOpen        bool
-	TUI              bool
 	Mux              bool
 	MuxSessions      int
 	QUICConns        int
@@ -798,7 +718,6 @@ type Config struct {
 	Resolver       *RemoteResolver
 	BufPool        *sync.Pool
 	HeaderBufPool  *sync.Pool
-	TLSBase        *tls.Config
 	MuxPool        *MuxClientPool
 	QUICPool       *QUICClientPool
 	IsQUICUpstream bool
@@ -914,6 +833,21 @@ func pickPreferredIPs(addrs []string) (primary, backup string) {
 	return primary, backup
 }
 
+func (r *RemoteResolver) storeCache(host, primary, backup string) {
+	now := time.Now()
+	r.cacheMu.Lock()
+	if len(r.cache) >= maxDNSCacheEntries {
+		r.evictDNSCacheLocked()
+	}
+	r.cache[host] = dnsCacheEntry{
+		ip:         primary,
+		backupIP:   backup,
+		expires:    now.Add(r.cacheTTL),
+		staleUntil: now.Add(r.staleTTL),
+	}
+	r.cacheMu.Unlock()
+}
+
 func (r *RemoteResolver) lookupFresh(host string) (string, string, error) {
 	if r.resolver != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
@@ -922,18 +856,7 @@ func (r *RemoteResolver) lookupFresh(host string) (string, string, error) {
 		if err == nil && len(addrs) > 0 {
 			primary, backup := pickPreferredIPs(addrs)
 			logInfo("[DNS] %s -> %s (remote: %s)", host, primary, r.serverIP)
-			now := time.Now()
-			r.cacheMu.Lock()
-			if len(r.cache) >= maxDNSCacheEntries {
-				r.evictDNSCacheLocked()
-			}
-			r.cache[host] = dnsCacheEntry{
-				ip:         primary,
-				backupIP:   backup,
-				expires:    now.Add(r.cacheTTL),
-				staleUntil: now.Add(r.staleTTL),
-			}
-			r.cacheMu.Unlock()
+			r.storeCache(host, primary, backup)
 			return primary, backup, nil
 		}
 		if err != nil {
@@ -958,18 +881,7 @@ func (r *RemoteResolver) lookupFresh(host string) (string, string, error) {
 	} else {
 		logDebug("[DNS] %s -> %s (cached system DNS)", host, primary)
 	}
-	now := time.Now()
-	r.cacheMu.Lock()
-	if len(r.cache) >= maxDNSCacheEntries {
-		r.evictDNSCacheLocked()
-	}
-	r.cache[host] = dnsCacheEntry{
-		ip:         primary,
-		backupIP:   backup,
-		expires:    now.Add(r.cacheTTL),
-		staleUntil: now.Add(r.staleTTL),
-	}
-	r.cacheMu.Unlock()
+	r.storeCache(host, primary, backup)
 	return primary, backup, nil
 }
 
@@ -1173,69 +1085,54 @@ func parseLogLevel(levelStr string) LogLevel {
 	}
 }
 
+func emitLog(tag, color, msg string, toFile bool) {
+	if tuiEnabled {
+		addTuiLog(time.Now().Format("15:04:05") + " " + color + tag + msg + AnsiReset)
+	} else {
+		if stdoutIsTTY {
+			fmt.Print("\r\033[K")
+		}
+		log.Print(color + tag + msg + AnsiReset)
+	}
+	if toFile {
+		addLogFileEntry(tag + msg)
+	}
+}
+
 func logDebug(format string, v ...interface{}) {
 	if globalLogLevel <= DEBUG {
-		if tuiEnabled {
-			addTuiLog(time.Now().Format("15:04:05") + " " + AnsiCyan + "[DEBUG] " + fmt.Sprintf(format, v...) + AnsiReset)
-		} else {
-			if stdoutIsTTY {
-				fmt.Print("\r\033[K")
-			}
-			log.Printf(AnsiCyan+"[DEBUG] "+format+AnsiReset, v...)
-		}
+		emitLog("[DEBUG] ", AnsiCyan, fmt.Sprintf(format, v...), false)
 	}
 }
 
 func logInfo(format string, v ...interface{}) {
 	if globalLogLevel <= INFO {
-		if tuiEnabled {
-			addTuiLog(time.Now().Format("15:04:05") + " " + AnsiGreen + "[INFO] " + fmt.Sprintf(format, v...) + AnsiReset)
-		} else {
-			if stdoutIsTTY {
-				fmt.Print("\r\033[K")
-			}
-			log.Printf(AnsiGreen+"[INFO] "+format+AnsiReset, v...)
-		}
+		emitLog("[INFO] ", AnsiGreen, fmt.Sprintf(format, v...), false)
 	}
 }
 
 func logWarn(format string, v ...interface{}) {
 	if globalLogLevel <= WARN {
-		msg := fmt.Sprintf(format, v...)
-		if tuiEnabled {
-			addTuiLog(time.Now().Format("15:04:05") + " " + AnsiYellow + "[WARN] " + msg + AnsiReset)
-		} else {
-			if stdoutIsTTY {
-				fmt.Print("\r\033[K")
-			}
-			log.Printf(AnsiYellow+"[WARN] "+format+AnsiReset, v...)
-		}
-		addLogFileEntry("[WARN] " + msg)
+		emitLog("[WARN] ", AnsiYellow, fmt.Sprintf(format, v...), true)
 	}
 }
 
 func logError(format string, v ...interface{}) {
 	if globalLogLevel <= ERROR {
-		msg := fmt.Sprintf(format, v...)
-		if tuiEnabled {
-			addTuiLog(time.Now().Format("15:04:05") + " " + AnsiRed + "[ERROR] " + msg + AnsiReset)
-		} else {
-			if stdoutIsTTY {
-				fmt.Print("\r\033[K")
-			}
-			log.Printf(AnsiRed+"[ERROR] "+format+AnsiReset, v...)
-		}
-		addLogFileEntry("[ERROR] " + msg)
+		emitLog("[ERROR] ", AnsiRed, fmt.Sprintf(format, v...), true)
 	}
 }
 
-// logRingFlushInterval throttles on-disk flushes of the log ring: every
-// WARN/ERROR used to rewrite the file SYNCHRONOUSLY under logRingMu, so an
-// error storm (e.g. ingress-queue-full spam on relay hot paths) converted
-// log volume into disk latency on every relay goroutine. The ring is still
-// updated for every entry; the file lags at most one interval behind and is
-// always finalized by saveLogFile on exit.
 const logRingFlushInterval = 2 * time.Second
+
+func formatLogRingLocked() string {
+	lines := make([]string, logRingLen)
+	start := (logRingPos - logRingLen + len(logRingBuf)) % len(logRingBuf)
+	for i := 0; i < logRingLen; i++ {
+		lines[i] = logRingBuf[(start+i)%len(logRingBuf)]
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
 
 func addLogFileEntry(entry string) {
 	logRingMu.Lock()
@@ -1243,8 +1140,7 @@ func addLogFileEntry(entry string) {
 		logRingMu.Unlock()
 		return
 	}
-	ts := time.Now().Format("2006-01-02 15:04:05")
-	logRingBuf[logRingPos] = ts + " " + entry
+	logRingBuf[logRingPos] = time.Now().Format("2006-01-02 15:04:05") + " " + entry
 	logRingPos = (logRingPos + 1) % len(logRingBuf)
 	if logRingLen < len(logRingBuf) {
 		logRingLen++
@@ -1253,12 +1149,7 @@ func addLogFileEntry(entry string) {
 	var content string
 	if due {
 		logLastFlush = time.Now()
-		var lines []string
-		start := (logRingPos - logRingLen + len(logRingBuf)) % len(logRingBuf)
-		for i := 0; i < logRingLen; i++ {
-			lines = append(lines, logRingBuf[(start+i)%len(logRingBuf)])
-		}
-		content = strings.Join(lines, "\n") + "\n"
+		content = formatLogRingLocked()
 	}
 	logRingMu.Unlock()
 	if due {
@@ -1272,13 +1163,7 @@ func saveLogFile() {
 	if logFilePath == "" || logRingLen == 0 {
 		return
 	}
-	var lines []string
-	start := (logRingPos - logRingLen + len(logRingBuf)) % len(logRingBuf)
-	for i := 0; i < logRingLen; i++ {
-		lines = append(lines, logRingBuf[(start+i)%len(logRingBuf)])
-	}
-	content := strings.Join(lines, "\n") + "\n"
-	if err := os.WriteFile(logFilePath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(logFilePath, []byte(formatLogRingLocked()), 0644); err != nil {
 		log.Printf("Failed to save log file: %v", err)
 	} else {
 		log.Printf("Log saved to %s (%d entries)", logFilePath, logRingLen)
@@ -1290,14 +1175,12 @@ func saveLogFile() {
 // that must match each other. Cloudflare cross-checks these signals.
 
 type BrowserProfile struct {
-	UA          string
-	AcceptLang  string
-	SecChUA     string // Chrome Client Hints; empty for Firefox/Safari
-	SecChUAMob  string // "?0" desktop, "?1" mobile
-	SecChUAPlat string // e.g. `"Windows"`, `"macOS"`, `"Android"`
-	IsChromium  bool   // drives TLS cipher ordering
-	IsMobile    bool
-	// TLS tuning
+	UA           string
+	AcceptLang   string
+	SecChUA      string // Chrome Client Hints; empty for Firefox/Safari
+	SecChUAMob   string // "?0" desktop, "?1" mobile
+	SecChUAPlat  string // e.g. `"Windows"`, `"macOS"`, `"Android"`
+	IsChromium   bool   // drives TLS cipher ordering
 	CipherSuites []uint16
 	CurvePrefs   []tls.CurveID
 }
@@ -1431,7 +1314,6 @@ var browserProfiles = []BrowserProfile{
 		SecChUAMob:   "?1",
 		SecChUAPlat:  `"Android"`,
 		IsChromium:   true,
-		IsMobile:     true,
 		CipherSuites: tlsCiphersChrome136,
 		CurvePrefs:   curvePrefsChrome,
 	},
@@ -1442,10 +1324,6 @@ func pickBrowserProfileIndex() int {
 	idx := prng.randIntn(len(browserProfiles))
 	maskPool.Put(prng)
 	return idx
-}
-
-func pickBrowserProfile() BrowserProfile {
-	return browserProfiles[pickBrowserProfileIndex()]
 }
 
 // Pre-built TLS configs for each browser profile (avoids per-connection clone)
@@ -1484,29 +1362,17 @@ func getProfileTLSConfigForHost(profileIdx int, serverName string) *tls.Config {
 // --- Header Sanitization ---
 
 func sanitizeHeader(value string) string {
-	if value == "" {
-		return ""
+	s := strings.TrimSpace(value)
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
 	}
-	b := []byte(value)
-	n := 0
-	for i := 0; i < len(b); i++ {
-		c := b[i]
-		if c != '\r' && c != '\n' {
-			b[n] = c
-			n++
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\r' && s[i] != '\n' {
+			b = append(b, s[i])
 		}
 	}
-	// Trim leading whitespace
-	start := 0
-	for start < n && (b[start] == ' ' || b[start] == '\t') {
-		start++
-	}
-	// Trim trailing whitespace
-	end := n
-	for end > start && (b[end-1] == ' ' || b[end-1] == '\t') {
-		end--
-	}
-	return string(b[start:end])
+	return strings.TrimSpace(string(b))
 }
 
 // --- WebSocket Framing ---
@@ -1778,11 +1644,6 @@ func validateWSHandshakeResponse(respBytes []byte) error {
 	}
 }
 
-// performWSHandshake sends a WebSocket handshake request and strictly validates the 101 response.
-func performWSHandshake(wsConn net.Conn, br *bufio.Reader, cfg *Config, wsHost, sniHostname string) error {
-	return performWSHandshakeWithProfile(wsConn, br, cfg, wsHost, sniHostname, pickBrowserProfile())
-}
-
 func performWSHandshakeWithProfile(wsConn net.Conn, br *bufio.Reader, cfg *Config, wsHost, sniHostname string, profile BrowserProfile) error {
 	wsURL := cfg.ParsedUpstream
 	path := "/"
@@ -1888,7 +1749,7 @@ func performWSHandshakeWithProfile(wsConn net.Conn, br *bufio.Reader, cfg *Confi
 	return nil
 }
 
-func dialFallbackIP(dialer *net.Dialer, ip net.IP, wsHost, wsPort, sniHostname string, cfg *Config) net.Conn {
+func dialFallbackIP(dialer *net.Dialer, ip net.IP, wsHost, wsPort, sniHostname string, profileIdx int, cfg *Config) net.Conn {
 	if ip == nil || ip.To4() == nil {
 		return nil
 	}
@@ -1900,8 +1761,7 @@ func dialFallbackIP(dialer *net.Dialer, ip net.IP, wsHost, wsPort, sniHostname s
 	var conn net.Conn
 	var err error
 	if cfg != nil && cfg.UpstreamIsWSS {
-		conf := getProfileTLSConfigForHost(pickBrowserProfileIndex(), sniHostname)
-		conn, err = tls.DialWithDialer(dialer, "tcp", fallbackAddr, conf)
+		conn, err = tls.DialWithDialer(dialer, "tcp", fallbackAddr, getProfileTLSConfigForHost(profileIdx, sniHostname))
 	} else {
 		conn, err = dialer.Dial("tcp", fallbackAddr)
 	}
@@ -1912,34 +1772,105 @@ func dialFallbackIP(dialer *net.Dialer, ip net.IP, wsHost, wsPort, sniHostname s
 	return conn
 }
 
-// dialFallback attempts to resolve the fakehost domain to get alternative
-// Cloudflare edge IPs when the primary upstream IP is unreachable.
-func dialFallback(dialer *net.Dialer, wsHost, wsPort, sniHostname string, cfg *Config) net.Conn {
+// dialFallback resolves the fakehost domain for alternative Cloudflare edge IPs.
+func dialFallback(dialer *net.Dialer, wsHost, wsPort, sniHostname string, profileIdx int, cfg *Config) net.Conn {
 	if net.ParseIP(wsHost) == nil {
 		return nil
 	}
 	if cfg != nil && cfg.Resolver != nil {
 		if primaryIP, backupIP, err := cfg.Resolver.ResolveDual(sniHostname); err == nil {
-			if conn := dialFallbackIP(dialer, net.ParseIP(primaryIP), wsHost, wsPort, sniHostname, cfg); conn != nil {
+			if conn := dialFallbackIP(dialer, net.ParseIP(primaryIP), wsHost, wsPort, sniHostname, profileIdx, cfg); conn != nil {
 				return conn
 			}
 			if backupIP != "" && backupIP != primaryIP {
-				if conn := dialFallbackIP(dialer, net.ParseIP(backupIP), wsHost, wsPort, sniHostname, cfg); conn != nil {
+				if conn := dialFallbackIP(dialer, net.ParseIP(backupIP), wsHost, wsPort, sniHostname, profileIdx, cfg); conn != nil {
 					return conn
 				}
 			}
 		}
 	}
-	ips, err := net.LookupIP(sniHostname)
-	if err != nil || len(ips) == 0 {
-		return nil
-	}
+	ips, _ := net.LookupIP(sniHostname)
 	for _, ip := range ips {
-		if conn := dialFallbackIP(dialer, ip, wsHost, wsPort, sniHostname, cfg); conn != nil {
+		if conn := dialFallbackIP(dialer, ip, wsHost, wsPort, sniHostname, profileIdx, cfg); conn != nil {
 			return conn
 		}
 	}
 	return nil
+}
+
+// dialUpstreamWS establishes one TCP/TLS + WebSocket HTTP 101 connection with sticky TLS+UA profile.
+func dialUpstreamWS(cfg *Config, pool *ConnPool) (*PooledConn, error) {
+	wsHost, wsPort := cfg.UpstreamHost, cfg.UpstreamPort
+	dialHost := wsHost
+	if cfg.Resolver != nil {
+		resolvedIP, err := cfg.Resolver.Resolve(wsHost)
+		if err != nil {
+			if pool != nil {
+				logDebug("[POOL] DNS resolve failed for upstream %s: %v", wsHost, err)
+				return nil, err
+			}
+			logError("[DNS] Failed to resolve upstream %s: %v", wsHost, err)
+		} else {
+			dialHost = resolvedIP
+		}
+	}
+
+	sniHostname := sanitizeHeader(wsHost)
+	if cfg.FakeHost != "" {
+		sniHostname = sanitizeHeader(strings.Split(cfg.FakeHost, ":")[0])
+	}
+	profileIdx := pickBrowserProfileIndex()
+	dialer := &net.Dialer{Timeout: time.Duration(cfg.ConnTimeout) * time.Second}
+
+	skipPrimary := false
+	if pool != nil {
+		pool.mu.Lock()
+		if until, ok := pool.deadIPs[dialHost]; ok {
+			if time.Now().Before(until) {
+				skipPrimary = true
+			} else {
+				delete(pool.deadIPs, dialHost)
+			}
+		}
+		pool.mu.Unlock()
+	}
+
+	var wsConn net.Conn
+	var err error
+	if !skipPrimary {
+		dialAddr := net.JoinHostPort(dialHost, wsPort)
+		if cfg.UpstreamIsWSS {
+			wsConn, err = tls.DialWithDialer(dialer, "tcp", dialAddr, getProfileTLSConfigForHost(profileIdx, sniHostname))
+		} else {
+			wsConn, err = dialer.Dial("tcp", dialAddr)
+		}
+		if err != nil && pool != nil {
+			logDebug("[POOL] Dial %s failed: %v", dialAddr, err)
+			pool.mu.Lock()
+			pool.deadIPs[dialHost] = time.Now().Add(5 * time.Minute)
+			pool.mu.Unlock()
+		}
+	}
+	if wsConn == nil && (skipPrimary || cfg.FakeHost != "") {
+		wsConn = dialFallback(dialer, wsHost, wsPort, sniHostname, profileIdx, cfg)
+		if wsConn != nil {
+			err = nil
+		} else if err == nil {
+			err = errors.New("upstream fallback dial failed")
+		}
+	}
+	if wsConn == nil {
+		return nil, err
+	}
+
+	optimizeSocket(wsConn, cfg)
+	br := bufio.NewReaderSize(wsConn, MaxHeaderSize)
+	if err := performWSHandshakeWithProfile(wsConn, br, cfg, wsHost, sniHostname, browserProfiles[profileIdx]); err != nil {
+		wsConn.Close()
+		return nil, err
+	}
+	now := time.Now()
+	return &PooledConn{wsConn: wsConn, br: br, created: now, lastUsed: now}, nil
 }
 
 // --- Connection Pool ---
@@ -2043,102 +1974,8 @@ func (p *ConnPool) cleanup() {
 }
 
 func (p *ConnPool) createConn() *PooledConn {
-	cfg := p.cfg
-	wsHost := cfg.UpstreamHost
-	wsPort := cfg.UpstreamPort
-
-	// DNS resolution
-	dialHost := wsHost
-	if cfg.Resolver != nil {
-		if resolvedIP, resolveErr := cfg.Resolver.Resolve(wsHost); resolveErr == nil {
-			dialHost = resolvedIP
-		} else {
-			logDebug("[POOL] DNS resolve failed for upstream %s: %v", wsHost, resolveErr)
-			return nil
-		}
-	}
-
-	dialAddr := net.JoinHostPort(dialHost, wsPort)
-	sniHostname := sanitizeHeader(wsHost)
-	if cfg.FakeHost != "" {
-		sniHostname = sanitizeHeader(strings.Split(cfg.FakeHost, ":")[0])
-	}
-
-	dialer := &net.Dialer{Timeout: time.Duration(cfg.ConnTimeout) * time.Second}
-
-	// Skip recently failed IPs, but allow retry after cooldown.
-	p.mu.Lock()
-	if until, ok := p.deadIPs[dialHost]; ok {
-		if time.Now().Before(until) {
-			p.mu.Unlock()
-			return p.tryFallbackDial(dialer, wsHost, wsPort, sniHostname)
-		}
-		delete(p.deadIPs, dialHost)
-	}
-	p.mu.Unlock()
-
-	profileIdx := pickBrowserProfileIndex()
-	var wsConn net.Conn
-	var err error
-	if cfg.UpstreamIsWSS {
-		conf := getProfileTLSConfigForHost(profileIdx, sniHostname)
-		wsConn, err = tls.DialWithDialer(dialer, "tcp", dialAddr, conf)
-	} else {
-		wsConn, err = dialer.Dial("tcp", dialAddr)
-	}
-	if err != nil {
-		logDebug("[POOL] Dial %s failed: %v", dialAddr, err)
-		// Temporarily suppress this IP; retry it after cooldown.
-		p.mu.Lock()
-		p.deadIPs[dialHost] = time.Now().Add(5 * time.Minute)
-		p.mu.Unlock()
-		if cfg.FakeHost != "" {
-			fallbackConn := p.tryFallbackDial(dialer, wsHost, wsPort, sniHostname)
-			if fallbackConn != nil {
-				return fallbackConn
-			}
-		}
-		return nil
-	}
-
-	optimizeSocket(wsConn, cfg)
-	br := bufio.NewReaderSize(wsConn, MaxHeaderSize)
-	if err := performWSHandshakeWithProfile(wsConn, br, cfg, wsHost, sniHostname, browserProfiles[profileIdx]); err != nil {
-		wsConn.Close()
-		return nil
-	}
-
-	return &PooledConn{
-		wsConn:   wsConn,
-		br:       br,
-		created:  time.Now(),
-		lastUsed: time.Now(),
-	}
-}
-
-// tryFallbackDial attempts to resolve the fakehost domain to get alternative
-// Cloudflare edge IPs when the primary upstream IP is unreachable.
-func (p *ConnPool) tryFallbackDial(dialer *net.Dialer, wsHost, wsPort, sniHostname string) *PooledConn {
-	conn := dialFallback(dialer, wsHost, wsPort, sniHostname, p.cfg)
-	if conn == nil {
-		return nil
-	}
-	optimizeSocket(conn, p.cfg)
-	br := bufio.NewReaderSize(conn, MaxHeaderSize)
-	return p.doHandshake(conn, br, p.cfg, sniHostname)
-}
-
-func (p *ConnPool) doHandshake(wsConn net.Conn, br *bufio.Reader, cfg *Config, sniHostname string) *PooledConn {
-	if err := performWSHandshake(wsConn, br, cfg, cfg.UpstreamHost, sniHostname); err != nil {
-		wsConn.Close()
-		return nil
-	}
-	return &PooledConn{
-		wsConn:   wsConn,
-		br:       br,
-		created:  time.Now(),
-		lastUsed: time.Now(),
-	}
+	c, _ := dialUpstreamWS(p.cfg, p)
+	return c
 }
 
 func (p *ConnPool) Get() *PooledConn {
@@ -2181,58 +2018,55 @@ func (p *ConnPool) Close() {
 // Global connection pool (initialized in main)
 var connPool *ConnPool
 
-// During sustained large transfers, read the next binary frame directly
-// into its final buffer. The previous length is only a read size hint.
-// Short, split and interleaved frames still use the general parser.
+// During sustained transfers (>= 4 KiB frames), wsBulkReader reads exact wire
+// frame sizes directly from the underlying socket into caller buffers without
+// touching bufio.Reader, preserving 0-copy alignment across masked, AEAD,
+// 16-bit/64-bit, and interleaved WINDOW control frames.
 type wsBulkReader struct {
+	conn           io.Reader
 	br             *bufio.Reader
 	hint           int
 	saved, pending []byte
 }
 
 func (r *wsBulkReader) Read(dst []byte) (int, error) {
-	if len(r.pending) == 0 {
+	if len(r.pending) > 0 {
+		n := copy(dst, r.pending)
+		r.pending = r.pending[n:]
+		if len(r.pending) == 0 {
+			r.pending = nil
+		}
+		return n, nil
+	}
+	if r.br != nil && (r.conn == nil || r.br.Buffered() > 0 || r.hint < 4096) {
 		return r.br.Read(dst)
 	}
-	n := copy(dst, r.pending)
-	r.pending = r.pending[n:]
-	return n, nil
+	return r.conn.Read(dst)
 }
 
-func (r *wsBulkReader) next(w io.Writer, buf []byte, crypto *Crypto) ([]byte, error) {
-	if r.hint >= 65536 && len(r.pending) == 0 && r.br.Buffered() == 0 {
-		n, err := r.br.Read(buf[:min(r.hint, len(buf))])
-		if n == 0 && err != nil {
-			return nil, err
-		}
-		if n >= 14 && buf[0] == 0x82 && buf[1]&127 == 127 {
-			length := binary.BigEndian.Uint64(buf[2:10])
-			header := 10
-			if buf[1]&128 != 0 {
-				header = 14
-			}
-			if length <= uint64(min(len(buf)-14, MaxWSFrameSize)) {
-				end := header + int(length)
-				if n > end {
-					r.saved = append(r.saved[:0], buf[end:n]...)
-					r.pending = r.saved
-				} else if n < end {
-					if _, err := io.ReadFull(r.br, buf[n:end]); err != nil {
-						return nil, err
-					}
-				}
-				r.hint = end
-				return decodeWSData(buf[header:end], buf[10:header], crypto)
-			}
-		}
-		// The read can contain part of the next frame. Preserve those bytes
-		// independently of the buffer passed on to the stream consumer.
-		r.saved = append(r.saved[:0], buf[:n]...)
-		r.pending = r.saved
+func parseWSHeader(b []byte) (hdr int, length uint64, ok bool) {
+	if len(b) < 2 {
+		return 0, 0, false
 	}
-	data, err := readWSFrameIntoFused(r, w, buf[14:], crypto)
-	r.hint = len(data) + 10
-	return data, err
+	length = uint64(b[1] & 127)
+	hdr = 2
+	if length == 126 {
+		hdr = 4
+	} else if length == 127 {
+		hdr = 10
+	}
+	if b[1]&128 != 0 {
+		hdr += 4
+	}
+	if len(b) < hdr {
+		return hdr, 0, false
+	}
+	if length == 126 {
+		length = uint64(binary.BigEndian.Uint16(b[2:4]))
+	} else if length == 127 {
+		length = uint64(binary.BigEndian.Uint64(b[2:10]))
+	}
+	return hdr, length, true
 }
 
 func decodeWSData(data, mask []byte, crypto *Crypto) ([]byte, error) {
@@ -2247,118 +2081,117 @@ func decodeWSData(data, mask []byte, crypto *Crypto) ([]byte, error) {
 	return data, nil
 }
 
-// readWSFrameIntoFused reads one WebSocket data frame from r, writing any Ping replies
-// to w. If crypto != nil and the frame is masked, unmasking and keystream decryption
-// are applied in a SINGLE 64-bit fused pass (payload ^ mask64 ^ keystream), halving
-// memory bus traffic on the ingress hot path.
-func readWSFrameIntoFused(r io.Reader, w io.Writer, buf []byte, crypto *Crypto) ([]byte, error) {
-	var hdrBuf []byte
-	if len(buf) >= 8 {
-		hdrBuf = buf[:8]
-	} else {
-		var hdrStack [8]byte
-		hdrBuf = hdrStack[:]
+func (r *wsBulkReader) next(w io.Writer, buf []byte, crypto *Crypto) ([]byte, error) {
+	rawSrc := r.conn
+	if rawSrc == nil {
+		rawSrc = r.br
 	}
-	for {
-		if _, err := io.ReadFull(r, hdrBuf[:2]); err != nil {
+	if r.hint >= 4096 && len(r.pending) == 0 && (r.br == nil || r.br.Buffered() == 0) {
+		n, err := rawSrc.Read(buf[:min(r.hint, len(buf))])
+		if n == 0 && err != nil {
 			return nil, err
 		}
-
-		fin := (hdrBuf[0] & 0x80) != 0
-		opcode := hdrBuf[0] & 0x0F
-		masked := (hdrBuf[1] & 0x80) != 0
-		payloadLen := uint64(hdrBuf[1] & 0x7F)
-
-		if payloadLen == 126 {
-			if _, err := io.ReadFull(r, hdrBuf[:2]); err != nil {
-				return nil, err
-			}
-			payloadLen = uint64(binary.BigEndian.Uint16(hdrBuf[:2]))
-		} else if payloadLen == 127 {
-			if _, err := io.ReadFull(r, hdrBuf[:8]); err != nil {
-				return nil, err
-			}
-			payloadLen = binary.BigEndian.Uint64(hdrBuf[:8])
-		}
-
-		if payloadLen > uint64(MaxWSFrameSize) {
-			return nil, errors.New("frame too large")
-		}
-
-		// RFC 6455 §5.5: Control frames (Close, Ping, Pong)
-		if opcode >= 0x8 {
-			if !fin {
-				return nil, errors.New("control frame must not be fragmented")
-			}
-			if payloadLen > 125 {
-				return nil, errors.New("control frame payload exceeds 125 bytes")
-			}
-		} else {
-			// RFC 6455 §5.4: Data frames
-			if opcode == 0x0 || !fin {
-				return nil, errors.New("fragmented websocket frames not supported")
-			}
-			if opcode != 0x1 && opcode != 0x2 {
-				return nil, fmt.Errorf("unsupported websocket opcode: 0x%X", opcode)
-			}
-		}
-
-		var maskKey [4]byte
-		if masked {
-			if _, err := io.ReadFull(r, hdrBuf[:4]); err != nil {
-				return nil, err
-			}
-			maskKey = [4]byte{hdrBuf[0], hdrBuf[1], hdrBuf[2], hdrBuf[3]}
-		}
-
-		var payload []byte
-		if payloadLen > uint64(len(buf)) {
-			payload = make([]byte, payloadLen)
-		} else {
-			payload = buf[:payloadLen]
-		}
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return nil, err
-		}
-
-		if opcode < 0x8 {
-			if masked {
-				return decodeWSData(payload, maskKey[:], crypto)
-			}
-			return decodeWSData(payload, nil, crypto)
-		}
-		if masked {
-			(*Crypto)(nil).mask(payload, maskKey[:])
-		}
-		switch opcode {
-		case 0x8:
-			return nil, io.EOF
-		case 0x9: // Ping
-			if w != nil {
-				if mw, ok := w.(*muxOutboundWriter); ok {
-					cp := append([]byte(nil), payload...)
-					_ = mw.enqueue(muxOutboundFrame{pong: true, pongData: cp})
-				} else if err := writeWSFrame(w, payload, 0xA, !masked); err != nil {
+		if hdrLen, pLen, ok := parseWSHeader(buf[:n]); ok && buf[0]&0x80 != 0 && (buf[0]&0x0F == 1 || buf[0]&0x0F == 2) && pLen <= uint64(min(len(buf)-14, MaxWSFrameSize)) {
+			end := hdrLen + int(pLen)
+			masked := buf[1]&128 != 0
+			if n > end {
+				r.saved = append(r.saved[:0], buf[end:n]...)
+				r.pending = r.saved
+			} else if n < end {
+				if _, err := io.ReadFull(rawSrc, buf[n:end]); err != nil {
 					return nil, err
 				}
 			}
-		case 0xA: // Pong
-			// Discard pong and continue reading
+			if end >= 4096 {
+				r.hint = end
+			}
+			var mask []byte
+			if masked {
+				mask = buf[hdrLen-4 : hdrLen]
+			}
+			return decodeWSData(buf[hdrLen:end], mask, crypto)
+		}
+		r.saved = append(r.saved[:0], buf[:n]...)
+		r.pending = r.saved
+	}
+	data, wireLen, err := readWSFrameIntoFused(r, w, buf[14:], crypto)
+	if wireLen >= 4096 {
+		r.hint = wireLen
+	}
+	return data, err
+}
+
+func readWSFrameIntoFused(r io.Reader, w io.Writer, buf []byte, crypto *Crypto) ([]byte, int, error) {
+	var hdr [14]byte
+	for {
+		if _, err := io.ReadFull(r, hdr[:2]); err != nil {
+			return nil, 0, err
+		}
+		fin := hdr[0]&0x80 != 0
+		opcode := hdr[0] & 0x0F
+		masked := hdr[1]&0x80 != 0
+		hdrLen, pLen, ok := parseWSHeader(hdr[:2])
+		if !ok {
+			if _, err := io.ReadFull(r, hdr[2:hdrLen]); err != nil {
+				return nil, 0, err
+			}
+			hdrLen, pLen, _ = parseWSHeader(hdr[:hdrLen])
+		}
+		if pLen > uint64(MaxWSFrameSize) {
+			return nil, 0, errors.New("frame too large")
+		}
+		if opcode >= 0x8 {
+			if !fin || pLen > 125 {
+				return nil, 0, errors.New("invalid websocket control frame")
+			}
+		} else if opcode == 0 || !fin || (opcode != 0x1 && opcode != 0x2) {
+			return nil, 0, fmt.Errorf("unsupported websocket opcode: 0x%X", opcode)
+		}
+
+		var payload []byte
+		if pLen > uint64(len(buf)) {
+			payload = make([]byte, int(pLen))
+		} else {
+			payload = buf[:int(pLen)]
+		}
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return nil, 0, err
+		}
+		var mask []byte
+		if masked {
+			mask = hdr[hdrLen-4 : hdrLen]
+		}
+		if opcode < 0x8 {
+			out, err := decodeWSData(payload, mask, crypto)
+			return out, hdrLen + int(pLen), err
+		}
+		if masked {
+			(*Crypto)(nil).mask(payload, mask)
+		}
+		switch opcode {
+		case 0x8:
+			return nil, 0, io.EOF
+		case 0x9:
+			if w != nil {
+				if mw, ok := w.(*muxOutboundWriter); ok {
+					_ = mw.enqueue(muxOutboundFrame{pong: true, pongData: append([]byte(nil), payload...)})
+				} else if err := writeWSFrame(w, payload, 0xA, !masked); err != nil {
+					return nil, 0, err
+				}
+			}
+		case 0xA:
 		default:
-			return nil, fmt.Errorf("unexpected websocket opcode: 0x%X", opcode)
+			return nil, 0, fmt.Errorf("unexpected websocket opcode: 0x%X", opcode)
 		}
 		if _, mux := w.(*muxOutboundWriter); mux {
-			// Let readLoop refresh the read deadline on a peer heartbeat.
-			return nil, nil
+			return nil, 0, nil
 		}
 	}
 }
 
-// readWSFrame is the handshake-path wrapper: no caller buffer, returns heap
-// copy. crypto (XOR or AEAD) is applied to data frames here; control frames
-// are never ciphered.
 func readWSFrame(r io.Reader, w io.Writer, crypto *Crypto) ([]byte, error) {
-	return readWSFrameIntoFused(r, w, nil, crypto)
+	data, _, err := readWSFrameIntoFused(r, w, nil, crypto)
+	return data, err
 }
 
 // --- Main Logic ---
@@ -2398,83 +2231,62 @@ func main() {
 	cpuProfileDurationFlag := flag.Int("cpuprofile-duration", 0, "Stop CPU profile after N seconds")
 
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "GOWAY v%s - High-Performance Secure Proxy (WebSocket & QUIC)\n\n", Version)
-		fmt.Fprintf(os.Stderr, "Usage:\n")
-		fmt.Fprintf(os.Stderr, "  Server Mode:  goway -p <listen_addr> -k <key> [options]\n")
-		fmt.Fprintf(os.Stderr, "  Client Mode:  goway -p <listen_addr> -up <upstream_url> -k <key> [options]\n\n")
-		fmt.Fprintf(os.Stderr, "Quick Start Examples:\n")
-		fmt.Fprintf(os.Stderr, "  # 1. Start Server (WebSocket + QUIC dual stack on port 8880):\n")
-		fmt.Fprintf(os.Stderr, "    goway -p :8880 -k mypassword\n\n")
-		fmt.Fprintf(os.Stderr, "  # 2. Start Client (SOCKS5/HTTP on port 1080 via WebSocket):\n")
-		fmt.Fprintf(os.Stderr, "    goway -p :1080 -up ws://server.com:8880 -k mypassword\n\n")
-		fmt.Fprintf(os.Stderr, "  # 3. Start Client via Cloudflare CDN (with SNI spoofing):\n")
-		fmt.Fprintf(os.Stderr, "    goway -p :1080 -up ws://cf-ip:8880 -fakehost server.com -k mypassword\n\n")
-		fmt.Fprintf(os.Stderr, "  # 4. Start Client via QUIC Mode (low-latency UDP for weak network):\n")
-		fmt.Fprintf(os.Stderr, "    goway -p :1080 -up quic://server.com:8880 -k mypassword\n\n")
-		fmt.Fprintf(os.Stderr, "Core Parameters:\n")
-		fmt.Fprintf(os.Stderr, "  -p string\n")
-		fmt.Fprintf(os.Stderr, "        Listen Address (e.g. :8080 or 0.0.0.0:8080) [Required]\n")
-		fmt.Fprintf(os.Stderr, "  -up string\n")
-		fmt.Fprintf(os.Stderr, "        Upstream WebSocket/QUIC URL (e.g. ws://host:port, wss://host:port, quic://host:port)\n")
-		fmt.Fprintf(os.Stderr, "        If omitted, runs as Server; if specified, runs as Client\n")
-		fmt.Fprintf(os.Stderr, "  -k string\n")
-		fmt.Fprintf(os.Stderr, "        Authentication and XOR encryption key (Required for server unless -allow-open)\n")
-		fmt.Fprintf(os.Stderr, "  -fakehost string\n")
-		fmt.Fprintf(os.Stderr, "        Spoofing Hostname / SNI for Cloudflare CDN or reverse proxies\n\n")
-		fmt.Fprintf(os.Stderr, "Performance & Multiplexing:\n")
-		fmt.Fprintf(os.Stderr, "  -mux\n")
-		fmt.Fprintf(os.Stderr, "        Enable 0-RTT Connection Multiplexing (default true)\n")
-		fmt.Fprintf(os.Stderr, "  -no-mux\n")
-		fmt.Fprintf(os.Stderr, "        Disable 0-RTT Connection Multiplexing (fallback to 1:1 pool)\n")
-		fmt.Fprintf(os.Stderr, "  -mux-sessions int\n")
-		fmt.Fprintf(os.Stderr, "        Number of parallel physical Mux sessions (default 8, max 64)\n")
-		fmt.Fprintf(os.Stderr, "  -mux-window int\n")
-		fmt.Fprintf(os.Stderr, "        MUX per-stream receive window in KiB (64..1048576, default 0 = auto adaptive)\n")
-		fmt.Fprintf(os.Stderr, "  -W int\n")
-		fmt.Fprintf(os.Stderr, "        App Buffer Size in KB (default 128, recommend 512-1024 for 4K streaming)\n")
-		fmt.Fprintf(os.Stderr, "  -socket-buffer int\n")
-		fmt.Fprintf(os.Stderr, "        TCP socket buffer in KiB (default 0 = automatic)\n")
-		fmt.Fprintf(os.Stderr, "  -no-tcp-nodelay\n")
-		fmt.Fprintf(os.Stderr, "        Disable TCP_NODELAY (disable Nagle bypass)\n")
-		fmt.Fprintf(os.Stderr, "  -no-tcp-keepalive\n")
-		fmt.Fprintf(os.Stderr, "        Disable TCP KeepAlive probes\n\n")
-		fmt.Fprintf(os.Stderr, "Security & Networking:\n")
-		fmt.Fprintf(os.Stderr, "  -dns string\n")
-		fmt.Fprintf(os.Stderr, "        Remote DNS server IP for target host resolution (e.g. 8.8.8.8, 1.1.1.1)\n")
-		fmt.Fprintf(os.Stderr, "  -block-local\n")
-		fmt.Fprintf(os.Stderr, "        Drop local/LAN loopback traffic in Client mode (default true)\n")
-		fmt.Fprintf(os.Stderr, "  -no-block-local\n")
-		fmt.Fprintf(os.Stderr, "        Allow local/LAN loopback traffic in Client mode\n")
-		fmt.Fprintf(os.Stderr, "  -verify-ssl\n")
-		fmt.Fprintf(os.Stderr, "        Enable strict SSL certificate verification for wss:// upstream\n")
-		fmt.Fprintf(os.Stderr, "  -verify-quic\n")
-		fmt.Fprintf(os.Stderr, "        Verify the QUIC server certificate against the key-derived pinned cert\n")
-		fmt.Fprintf(os.Stderr, "  -quic-conns int\n")
-		fmt.Fprintf(os.Stderr, "        Number of parallel QUIC connections (default 1, max 16)\n")
-		fmt.Fprintf(os.Stderr, "  -server-block-local\n")
-		fmt.Fprintf(os.Stderr, "        Server mode: reject target hosts on local/LAN addresses (default true)\n")
-		fmt.Fprintf(os.Stderr, "  -cipher string\n")
-		fmt.Fprintf(os.Stderr, "        Application-layer cipher mode: \"aead\" = AES-256-GCM per frame\n")
-		fmt.Fprintf(os.Stderr, "        (BOTH ends must match; default \"\" = legacy XOR stream)\n")
-		fmt.Fprintf(os.Stderr, "  -allow-open\n")
-		fmt.Fprintf(os.Stderr, "        Allow server mode without authentication key (open proxy risk)\n")
-		fmt.Fprintf(os.Stderr, "  -max-conn int\n")
-		fmt.Fprintf(os.Stderr, "        Max Concurrent Connections limit (default 1500)\n")
-		fmt.Fprintf(os.Stderr, "  -connection-timeout int\n")
-		fmt.Fprintf(os.Stderr, "        Idle connection timeout in seconds (default 60)\n\n")
-		fmt.Fprintf(os.Stderr, "Diagnostics & UI:\n")
-		fmt.Fprintf(os.Stderr, "  -log string\n")
-		fmt.Fprintf(os.Stderr, "        Log Level: DEBUG, INFO, WARN, ERROR (default \"INFO\")\n")
-		fmt.Fprintf(os.Stderr, "  -log-file string\n")
-		fmt.Fprintf(os.Stderr, "        Save last 10 warning/error log entries to file on exit (e.g. goway.log)\n")
-		fmt.Fprintf(os.Stderr, "  -tui\n")
-		fmt.Fprintf(os.Stderr, "        Enable GUI-style Terminal User Interface dashboard\n")
-		fmt.Fprintf(os.Stderr, "  -version\n")
-		fmt.Fprintf(os.Stderr, "        Print version and exit\n")
-		fmt.Fprintf(os.Stderr, "  -cpuprofile string\n")
-		fmt.Fprintf(os.Stderr, "        Write CPU execution profile to file (for PGO compilation)\n")
-		fmt.Fprintf(os.Stderr, "  -cpuprofile-duration int\n")
-		fmt.Fprintf(os.Stderr, "        Stop CPU profiling after N seconds\n")
+		fmt.Fprintf(os.Stderr, `GOWAY v%s - High-Performance Secure Proxy (WebSocket & QUIC)
+
+Usage:
+  Server Mode:  goway -p <listen_addr> -k <key> [options]
+  Client Mode:  goway -p <listen_addr> -up <upstream_url> -k <key> [options]
+
+Quick Start Examples:
+  # 1. Start Server (WebSocket + QUIC dual stack on port 8880):
+    goway -p :8880 -k mypassword
+
+  # 2. Start Client (SOCKS5/HTTP on port 1080 via WebSocket):
+    goway -p :1080 -up ws://server.com:8880 -k mypassword
+
+  # 3. Start Client via Cloudflare CDN (with SNI spoofing):
+    goway -p :1080 -up ws://cf-ip:8880 -fakehost server.com -k mypassword
+
+  # 4. Start Client via QUIC Mode (low-latency UDP for weak network):
+    goway -p :1080 -up quic://server.com:8880 -k mypassword
+
+Core Parameters:
+  -p string        Listen Address (e.g. :8080 or 0.0.0.0:8080) [Required]
+  -up string       Upstream URL (ws://, wss://, quic://, quic+tls://); omit for Server
+  -k string        Authentication and encryption key (required for Server unless -allow-open)
+  -fakehost string Spoofing Hostname / SNI for Cloudflare CDN or reverse proxies
+
+Performance & Multiplexing:
+  -mux             Enable 0-RTT Connection Multiplexing (default true)
+  -no-mux          Disable Multiplexing (fallback to 1:1 pool)
+  -mux-sessions    Number of parallel physical Mux sessions (default 8, max 64)
+  -mux-window      MUX per-stream receive window in KiB (64..1048576, default 0 = auto)
+  -W int           App Buffer Size in KB (default 128)
+  -socket-buffer   TCP socket buffer in KiB (default 0 = automatic)
+  -no-tcp-nodelay  Disable TCP_NODELAY
+  -no-tcp-keepalive Disable TCP KeepAlive probes
+
+Security & Networking:
+  -dns string          Remote DNS server IP (e.g. 8.8.8.8)
+  -block-local         Drop local/LAN loopback traffic in Client mode (default true)
+  -no-block-local      Allow local/LAN loopback traffic
+  -server-block-local  Server mode: reject target hosts on local/LAN addresses (default true)
+  -verify-ssl          Enable strict SSL certificate verification for wss://
+  -verify-quic         Verify QUIC server certificate against key-derived pinned cert
+  -quic-conns int      Number of parallel QUIC connections (default 1, max 16)
+  -cipher string       Application cipher mode: "aead" = AES-256-GCM (default "" = XOR)
+  -allow-open          Allow server mode without authentication key
+  -max-conn int        Max Concurrent Connections limit (default 1500)
+  -connection-timeout  Idle connection timeout in seconds (default 60)
+
+Diagnostics & UI:
+  -log string          Log Level: DEBUG, INFO, WARN, ERROR (default "INFO")
+  -log-file string     Save last 10 warning/error log entries to file
+  -tui                 Enable Terminal User Interface dashboard
+  -version             Print version and exit
+  -cpuprofile string   Write CPU execution profile to file
+  -cpuprofile-duration Stop CPU profiling after N seconds
+`, Version)
 	}
 
 	flag.Parse()
@@ -2600,23 +2412,16 @@ func main() {
 		cfg.Resolver = NewRemoteResolver("")
 	}
 
-	var host string
-	var portStr string
-	if strings.Contains(pInput, ":") {
-		h, p, splitErr := net.SplitHostPort(pInput)
-		if splitErr != nil {
-			fmt.Printf("Error: invalid listen address '%s': %v\n", pInput, splitErr)
-			os.Exit(1)
-		}
-		if h == "" {
-			host = "0.0.0.0"
-		} else {
-			host = h
-		}
-		portStr = p
-	} else {
+	if !strings.Contains(pInput, ":") {
+		pInput = ":" + pInput
+	}
+	host, portStr, splitErr := net.SplitHostPort(pInput)
+	if splitErr != nil {
+		fmt.Printf("Error: invalid listen address '%s': %v\n", pInput, splitErr)
+		os.Exit(1)
+	}
+	if host == "" {
 		host = "0.0.0.0"
-		portStr = pInput
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
@@ -2670,75 +2475,36 @@ func main() {
 	listenAddr := net.JoinHostPort(cfg.ProxyHost, strconv.Itoa(cfg.ProxyPort))
 
 	if !tuiEnabled {
-		// Print Banner
-		mode := "Server"
-		if cfg.Upstream != "" {
-			mode = "Client (HTTP + SOCKS5)"
-		}
-
-		fmt.Printf("%sGOWAY v%s%s\n", AnsiCyan, Version, AnsiReset)
-		fmt.Printf("%s%s%s\n", AnsiCyan, strings.Repeat("-", 60), AnsiReset)
-
-		fmt.Printf(" [+] Mode:        %s%s%s\n", AnsiGreen, mode, AnsiReset)
+		isClient := cfg.Upstream != ""
+		fmt.Printf("%sGOWAY v%s%s\n%s%s%s\n", AnsiCyan, Version, AnsiReset, AnsiCyan, strings.Repeat("-", 60), AnsiReset)
+		fmt.Printf(" [+] Mode:        %s%s%s\n", AnsiGreen, pickStr(isClient, "Client (HTTP + SOCKS5)", "Server"), AnsiReset)
 		fmt.Printf(" [+] Listen:      %s%s%s\n", AnsiYellow, listenAddr, AnsiReset)
-
-		if cfg.Upstream != "" {
+		if isClient {
 			fmt.Printf(" [+] Upstream:    %s%s%s\n", AnsiMagenta, cfg.Upstream, AnsiReset)
-			verifyStr := "Disabled (Insecure)"
-			verifyCol := AnsiRed
-			if cfg.VerifySSL {
-				verifyStr = "Enabled"
-				verifyCol = AnsiGreen
-			}
-			fmt.Printf(" [+] SSL Verify:  %s%s%s\n", verifyCol, verifyStr, AnsiReset)
+			fmt.Printf(" [+] SSL Verify:  %s\n", pickStr(cfg.VerifySSL, AnsiGreen+"Enabled"+AnsiReset, AnsiRed+"Disabled (Insecure)"+AnsiReset))
 			fmt.Printf(" [+] User-Agent:  %sBrowser Profile (Sticky TLS+UA)%s\n", AnsiGreen, AnsiReset)
-			muxStr := AnsiGreen + fmt.Sprintf("Enabled (0-RTT Multiplexing, sessions: %d)", cfg.MuxSessions) + AnsiReset
-			if !cfg.Mux {
-				muxStr = AnsiYellow + "Disabled (1:1 Legacy)" + AnsiReset
-			}
+			muxStr := pickStr(cfg.Mux, AnsiGreen+fmt.Sprintf("Enabled (0-RTT Multiplexing, sessions: %d)", cfg.MuxSessions)+AnsiReset, AnsiYellow+"Disabled (1:1 Legacy)"+AnsiReset)
 			fmt.Printf(" [+] Mux:         %s\n", muxStr)
 		}
-
+		dnsInfo := AnsiYellow + "System default" + AnsiReset
 		if cfg.Resolver != nil && cfg.Resolver.serverIP != "" {
-			fmt.Printf(" [+] DNS:         %sRemote: %s (UDP+TCP)%s\n", AnsiGreen, cfg.Resolver.serverIP, AnsiReset)
-		} else {
-			fmt.Printf(" [+] DNS:         %sSystem default%s\n", AnsiYellow, AnsiReset)
+			dnsInfo = AnsiGreen + "Remote: " + cfg.Resolver.serverIP + " (UDP+TCP)" + AnsiReset
 		}
-
+		fmt.Printf(" [+] DNS:         %s\n", dnsInfo)
+		authInfo := pickStr(isClient, AnsiYellow+"DISABLED"+AnsiReset, AnsiRed+"DISABLED (--allow-open enabled — Open Proxy!)"+AnsiReset)
 		if cfg.Crypto != nil {
-			if cfg.Cipher == "aead" {
-				fmt.Printf(" [+] Auth:        %sEnabled (AES-256-GCM)%s\n", AnsiGreen, AnsiReset)
-			} else {
-				fmt.Printf(" [+] Auth:        %sEnabled (XOR)%s\n", AnsiGreen, AnsiReset)
-			}
-		} else if cfg.Upstream == "" {
-			fmt.Printf(" [+] Auth:        %sDISABLED (--allow-open enabled — Open Proxy!)%s\n", AnsiRed, AnsiReset)
-		} else {
-			// Client mode without key: server may still accept unauthenticated
-			fmt.Printf(" [+] Auth:        %sDISABLED%s\n", AnsiYellow, AnsiReset)
+			authInfo = AnsiGreen + pickStr(cfg.Cipher == "aead", "Enabled (AES-256-GCM)", "Enabled (XOR)") + AnsiReset
 		}
-
-		bufKB := cfg.BufferSize / 1024
-		bufInfo := fmt.Sprintf("%d KB", bufKB)
+		fmt.Printf(" [+] Auth:        %s\n", authInfo)
+		bufInfo := fmt.Sprintf("%d KB", cfg.BufferSize/1024)
 		if cfg.SocketBuffer > 0 {
 			bufInfo += fmt.Sprintf(" (Socket: %d KB)", cfg.SocketBuffer)
 		}
 		fmt.Printf(" [+] Memory:      %d MiB (%s profile, Window: %d KiB, Queue: %d)\n", adaptiveMemMiB, adaptiveTierName, muxInitialWindowKib, muxStreamIngressQueue)
 		fmt.Printf(" [+] Buffer:      %s\n", bufInfo)
 		fmt.Printf(" [+] Max Conns:   %d\n", cfg.MaxConns)
-		blockLocalActive := (cfg.Upstream != "" && cfg.BlockLocal) || (cfg.Upstream == "" && cfg.ServerBlockLocal)
-		if blockLocalActive {
-			fmt.Printf(" [+] Block Local: %sEnabled (Client & Server)%s\n", AnsiGreen, AnsiReset)
-		} else {
-			fmt.Printf(" [+] Block Local: %sDisabled%s\n", AnsiRed, AnsiReset)
-		}
-	}
-
-	cfg.TLSBase = &tls.Config{
-		InsecureSkipVerify: !cfg.VerifySSL,
-		MinVersion:         tls.VersionTLS12,
-		MaxVersion:         tls.VersionTLS13,
-		ClientSessionCache: tls.NewLRUClientSessionCache(128), // TLS session resumption
+		blockLocalOn := (isClient && cfg.BlockLocal) || (!isClient && cfg.ServerBlockLocal)
+		fmt.Printf(" [+] Block Local: %s\n", pickStr(blockLocalOn, AnsiGreen+"Enabled (Client & Server)"+AnsiReset, AnsiRed+"Disabled"+AnsiReset))
 	}
 
 	// Pre-build TLS configs for each browser profile with pre-bound SNI
@@ -2747,8 +2513,13 @@ func main() {
 		if cfg.FakeHost != "" {
 			sniDefault = sanitizeHeader(strings.Split(cfg.FakeHost, ":")[0])
 		}
-		cfg.TLSBase.ServerName = sniDefault
-		initProfileTLSConfigs(cfg.TLSBase)
+		initProfileTLSConfigs(&tls.Config{
+			InsecureSkipVerify: !cfg.VerifySSL,
+			MinVersion:         tls.VersionTLS12,
+			MaxVersion:         tls.VersionTLS13,
+			ServerName:         sniDefault,
+			ClientSessionCache: tls.NewLRUClientSessionCache(128),
+		})
 	}
 
 	minBufSize := maxMuxV2Chunk + 14 + MuxHeaderLen
@@ -2796,7 +2567,7 @@ func main() {
 		}
 
 		// Startup test: verify upstream IP is reachable (asynchronous with fast 3s timeout)
-		if net.ParseIP(cfg.UpstreamHost) != nil {
+		if cfg.FakeHost != "" && !cfg.IsQUICUpstream && net.ParseIP(cfg.UpstreamHost) != nil {
 			go func() {
 				probeTimeout := 3 * time.Second
 				if cfg.ConnTimeout > 0 && cfg.ConnTimeout < 3 {
@@ -3305,7 +3076,7 @@ type MuxStream struct {
 	closeOnce   sync.Once
 	closed      chan struct{}
 	bufMu       sync.Mutex
-	queuedBytes int64
+	queuedBytes atomic.Int64
 	hasSpace    chan struct{}
 	ingress     chan muxDataFrame
 	// Includes frames being delivered outside ingress. Direct pushes cannot overtake them.
@@ -3327,12 +3098,12 @@ func newMuxStream(id uint32, session *muxSession) *MuxStream {
 
 func (s *MuxStream) tryDeliver(frame muxDataFrame) bool {
 	size := int64(len(frame.data))
-	if s.queuedBytes+size > muxStreamBufferLimit {
+	if s.queuedBytes.Load()+size > muxStreamBufferLimit {
 		return false
 	}
 	select {
 	case s.readChan <- frame:
-		s.queuedBytes += size
+		s.queuedBytes.Add(size)
 		return true
 	default:
 		return false
@@ -3426,15 +3197,15 @@ func (s *MuxStream) consumedBytes(n int) {
 	if n <= 0 {
 		return
 	}
-	s.bufMu.Lock()
-	s.queuedBytes = max(0, s.queuedBytes-int64(n))
+	if s.queuedBytes.Add(-int64(n)) < 0 {
+		s.queuedBytes.Store(0)
+	}
 	if s.inFlight.Load() > 0 {
 		select {
 		case s.hasSpace <- struct{}{}:
 		default:
 		}
 	}
-	s.bufMu.Unlock()
 }
 
 // WINDOW refunds are batched up to half a window. Larger chunks may
@@ -3450,7 +3221,7 @@ func (g *creditGate) chunkSize() int {
 
 func (s *MuxStream) cleanup() {
 	s.bufMu.Lock()
-	s.queuedBytes = 0
+	s.queuedBytes.Store(0)
 	ing := s.ingress
 	s.bufMu.Unlock()
 	for {
@@ -3552,8 +3323,8 @@ type muxStreamQueue struct {
 	deficit int
 }
 
-// One writer owns the WebSocket. Producers share a bounded set of DATA
-// queues. Control frames bypass that limit so WINDOW can always make progress.
+// One writer owns the WebSocket and encodes frames so T_producer < T_consumer,
+// keeping the writer draining continuously without per-frame cond park/wake.
 type muxOutboundWriter struct {
 	conn         net.Conn
 	prng         *maskPRNG
@@ -3571,7 +3342,7 @@ type muxOutboundWriter struct {
 	loopWaiting  bool
 	closed       bool
 	done         chan struct{}
-	queuedFrames atomic.Int64 // lock-free congestion score for session selection
+	queuedFrames atomic.Int64
 	writeTimeout time.Duration
 	batchMax     int
 	queueDepth   int
@@ -3608,8 +3379,6 @@ func newMuxOutboundWriterBatched(conn net.Conn, prng *maskPRNG, crypto *Crypto, 
 		isTLS:        isTLS,
 	}
 	if w.batchMax > 1 {
-		// Batched links need room for several writev calls. A fast link
-		// drains one frame at a time and can keep a shorter backlog.
 		w.queueDepth = muxOutboundQueueDepth
 		w.scratchBufs = make(net.Buffers, 0, w.batchMax)
 	}
@@ -3618,7 +3387,6 @@ func newMuxOutboundWriterBatched(conn net.Conn, prng *maskPRNG, crypto *Crypto, 
 	return w
 }
 
-// On low-RTT links a single write avoids the latency of a burst of frames.
 func writevBatchFor(setupDur time.Duration) int {
 	if setupDur > muxWritevSlowLinkSetup {
 		return muxWritevMaxFrames
@@ -3671,8 +3439,6 @@ func (w *muxOutboundWriter) flushBatch() error {
 		}
 		_, err = w.conn.Write(out)
 	default:
-		// WriteTo advances the receiver. Restore its original backing array
-		// so subsequent batches can append without allocating again.
 		_, err = w.scratchBufs.WriteTo(w.conn)
 	}
 	clear(bufs)
@@ -3714,12 +3480,9 @@ func (w *muxOutboundWriter) loop() {
 		if len(batch) == 0 {
 			return
 		}
-		// A one-way transfer may not receive a WINDOW before ConnTimeout.
-		// Only the writer sets write deadlines, so a blocked write stays bounded.
 		if w.writeTimeout > 0 && deadlineThrottle(&lastWriteSet) {
 			deadline := lastWriteSet.Add(w.writeTimeout)
 			if batch[0].ping {
-				// Our own keepalive cannot prove the peer is still alive.
 				_ = w.conn.SetWriteDeadline(deadline)
 			} else {
 				_ = w.conn.SetDeadline(deadline)
@@ -3737,8 +3500,6 @@ func (w *muxOutboundWriter) loop() {
 	}
 }
 
-// Wait only for the first frame. Drain the ready batch under a single lock
-// and return ownership to the writer before encoding or doing any I/O.
 func (w *muxOutboundWriter) nextBatch(batch []muxOutboundFrame) []muxOutboundFrame {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -3758,7 +3519,7 @@ func (w *muxOutboundWriter) nextBatch(batch []muxOutboundFrame) []muxOutboundFra
 		if w.total == 0 || len(batch) >= w.batchMax {
 			break
 		}
-		size += f.payloadLen + 14 // MUX header is already in payloadLen.
+		size += f.payloadLen + 14
 		if size >= muxWritevMaxBytes {
 			break
 		}
@@ -3770,8 +3531,6 @@ func (w *muxOutboundWriter) nextBatch(batch []muxOutboundFrame) []muxOutboundFra
 	return batch
 }
 
-// SYN must precede its DATA. FIN and RST must wait for their own DATA,
-// while controls for other streams are free to pass.
 func (w *muxOutboundWriter) popLocked() muxOutboundFrame {
 	for i, f := range w.priority {
 		if (f.cmd == MuxCmdFIN || f.cmd == MuxCmdRST) && w.streams[f.streamID] != nil {
@@ -3799,8 +3558,6 @@ func (w *muxOutboundWriter) removeAtLocked(i int) {
 	}
 }
 
-// Each nonempty stream gets one quantum per visit. When its queue drains,
-// its successor moves into the same slot and must not be skipped.
 func (w *muxOutboundWriter) nextDataLocked() (muxOutboundFrame, bool) {
 	for len(w.rotation) > 0 {
 		if w.pos >= len(w.rotation) {
@@ -3838,8 +3595,6 @@ func (w *muxOutboundWriter) enqueue(f muxOutboundFrame) bool {
 	return w.enqueueLocked(f, true)
 }
 
-// A reset closes the stream before dropping its queue. Recheck under the
-// writer lock after every wait so a blocked producer cannot recreate it.
 func (w *muxOutboundWriter) enqueueData(f muxOutboundFrame, closed <-chan struct{}) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -3879,8 +3634,6 @@ func (w *muxOutboundWriter) enqueueLocked(f muxOutboundFrame, isPriority bool) b
 			w.streams[f.streamID] = q
 			w.rotation = append(w.rotation, f.streamID)
 		} else if len(q.frames) == cap(q.frames) && q.head*2 >= len(q.frames) {
-			// Compact only after half the storage has been consumed. A
-			// saturated queue otherwise shifts every frame on each push.
 			n := copy(q.frames, q.frames[q.head:])
 			clear(q.frames[n:])
 			q.frames = q.frames[:n]
@@ -3904,7 +3657,6 @@ func (w *muxOutboundWriter) enqueuePing() bool {
 	return w.enqueue(muxOutboundFrame{ping: true})
 }
 
-// The WebSocket reader recognizes this writer and queues Pong explicitly.
 func (w *muxOutboundWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
@@ -3974,39 +3726,23 @@ type muxSession struct {
 	prng          *maskPRNG
 	writer        *muxOutboundWriter
 	activeStreams atomic.Int64
-	// W3: peer-advertised receive window in bytes (0 = not negotiated).
-	peerWindow atomic.Int64
+	peerWindow    atomic.Int64
 }
 
 func (s *muxSession) ActiveStreams() int64 {
-	cnt := s.activeStreams.Load()
-	if cnt < 0 {
-		return 0
-	}
-	return cnt
+	return max(0, s.activeStreams.Load())
 }
 
 func (s *muxSession) QueuedFrames() int64 {
 	if s.writer == nil {
 		return 0
 	}
-	q := s.writer.queuedFrames.Load()
-	if q < 0 {
-		return 0
-	}
-	return q
+	return max(0, s.writer.queuedFrames.Load())
 }
 
 func (s *muxSession) decrementActiveStreams() {
-	for {
-		cur := s.activeStreams.Load()
-		if cur <= 0 {
-			s.activeStreams.Store(0)
-			return
-		}
-		if s.activeStreams.CompareAndSwap(cur, cur-1) {
-			return
-		}
+	if s.activeStreams.Add(-1) < 0 {
+		s.activeStreams.Store(0)
 	}
 }
 
@@ -4180,7 +3916,6 @@ func (s *muxSession) SendFrame(streamID uint32, cmd byte, payload []byte) error 
 	return s.queueFrame(streamID, cmd, bPtr, pool, wireLen, nil)
 }
 
-// queueFrame transfers ownership to the writer, including on enqueue failure.
 func (s *muxSession) queueFrame(id uint32, cmd byte, ptr *[]byte, pool *sync.Pool, wireLen int, closed <-chan struct{}) error {
 	encodeMuxHeader((*ptr)[14:], id, cmd, wireLen)
 	f := muxOutboundFrame{bPtr: ptr, pool: pool, payloadOff: 14, payloadLen: MuxHeaderLen + wireLen, opcode: 0x2, streamID: id, cmd: cmd}
@@ -4198,7 +3933,7 @@ func (s *muxSession) queueFrame(id uint32, cmd byte, ptr *[]byte, pool *sync.Poo
 
 func (s *muxSession) readLoop() {
 	defer s.Close()
-	reader := wsBulkReader{br: s.br}
+	reader := wsBulkReader{conn: s.wsConn, br: s.br}
 	bPtr := s.cfg.BufPool.Get().(*[]byte)
 	defer func() {
 		if bPtr != nil {
@@ -4340,8 +4075,6 @@ func NewMuxClientPool(cfg *Config, maxSessions int) *MuxClientPool {
 	return p
 }
 
-// prewarm establishes initial MUX session(s) at startup so the first browser
-// request hits a warm 0-RTT tunnel without waiting for TCP+TLS+WS handshake.
 func (p *MuxClientPool) prewarm() {
 	p.mu.Lock()
 	if p.closed || len(p.sessions) > 0 || p.dialing > 0 {
@@ -4414,17 +4147,13 @@ func (p *MuxClientPool) GetSession() (*muxSession, error) {
 		}
 		p.sessions = valid
 
-		// If at least one session is active, select the least loaded
 		if len(p.sessions) > 0 {
 			sess := p.pickBestSessionLocked()
 			sess.activeStreams.Add(1)
-
-			// Scale up in background if pool capacity is not yet reached
 			if !p.closed && len(p.sessions)+p.dialing < p.maxSess && time.Since(p.lastFail) >= time.Second {
 				p.dialing++
 				go p.dialBackgroundSession()
 			}
-
 			p.mu.Unlock()
 			return sess, nil
 		}
@@ -4917,8 +4646,10 @@ func handleServer(wsConn net.Conn, cfg *Config) {
 
 	headerBytes, err := readUntilCRLFCRLF(br)
 	if err != nil {
-		logError("handleServer read headers err: %v", err)
-		wsConn.Write(http400Resp)
+		if !errors.Is(err, io.EOF) {
+			logError("handleServer read headers err: %v", err)
+			wsConn.Write(http400Resp)
+		}
 		return
 	}
 	if indexFold(headerBytes, "upgrade: websocket") < 0 {
@@ -5017,17 +4748,21 @@ func wsPlaintext(buf []byte, rc *Crypto) []byte {
 	return buf[14:]
 }
 
-// TCP and WebSocket each have one reader. Activity in either direction
-// renews both read deadlines, but never extends a blocked write.
+// TCP and WebSocket each have one reader. Clean EOF forwards WebSocket Close
+// (0x8) or TCP CloseWrite so half-closed requests complete without truncation.
 func relayWebSocket(tcp, ws net.Conn, br *bufio.Reader, client bool, cfg *Config) {
+	type result struct {
+		toWS bool
+		err  error
+	}
 	timeout := time.Duration(cfg.ConnTimeout) * time.Second
 	writer := &lockedWSWriter{w: ws}
 	rc := relayCrypto(cfg)
-	done := make(chan struct{}, 2)
-	finish := func() { done <- struct{}{} }
+	done := make(chan result, 2)
 
 	go func() {
-		defer finish()
+		var rErr error
+		defer func() { done <- result{true, rErr} }()
 		b := cfg.BufPool.Get().(*[]byte)
 		defer cfg.BufPool.Put(b)
 		buf := *b
@@ -5049,45 +4784,72 @@ func relayWebSocket(tcp, ws net.Conn, br *bufio.Reader, client bool, cfg *Config
 					wireLen = rc.sealPrepared(buf[14:], n)
 				}
 				refreshWriteDeadline(ws, timeout, &lastWrite)
-				// Legacy 1:1 TCP data uses WS masking only, unlike MUX and UDP.
-				if writeWSData(writer, buf, wireLen, prng, nil) != nil {
+				if wErr := writeWSData(writer, buf, wireLen, prng, nil); wErr != nil {
+					rErr = wErr
 					return
 				}
 				counter.add(n)
 			}
 			if err != nil {
+				if err != io.EOF {
+					rErr = err
+				}
 				return
 			}
 		}
 	}()
 
 	go func() {
-		defer finish()
+		var rErr error
+		defer func() { done <- result{false, rErr} }()
 		b := cfg.BufPool.Get().(*[]byte)
 		defer cfg.BufPool.Put(b)
 		counter := relayCounter{up: !client}
 		defer counter.flush()
-		reader := wsBulkReader{br: br}
+		reader := wsBulkReader{conn: ws, br: br}
 		var lastRead, lastWrite time.Time
 		for {
 			refreshRelayDeadlines(ws, tcp, timeout, &lastRead)
 			data, err := reader.next(writer, *b, rc)
 			if err != nil {
+				if err != io.EOF {
+					rErr = err
+				}
 				return
 			}
 			refreshWriteDeadline(tcp, timeout, &lastWrite)
 			n, err := tcp.Write(data)
 			counter.add(n)
 			if err != nil {
+				rErr = err
 				return
 			}
 		}
 	}()
 
+	first := <-done
+	if first.err == nil {
+		if first.toWS {
+			refreshWriteDeadline(ws, timeout, &time.Time{})
+			first.err = writeWSFrame(writer, nil, 0x8, client)
+		} else if tc, ok := tcp.(*net.TCPConn); ok {
+			first.err = tc.CloseWrite()
+		}
+	}
+	if first.err != nil {
+		_ = ws.Close()
+		_ = tcp.Close()
+	} else if timeout > 0 {
+		deadline := time.Now().Add(timeout)
+		if first.toWS {
+			_ = ws.SetReadDeadline(deadline)
+		} else {
+			_ = tcp.SetReadDeadline(deadline)
+		}
+	}
 	<-done
 	_ = ws.Close()
 	_ = tcp.Close()
-	<-done
 }
 
 // --- UDP batch reads (recvmmsg) ---
@@ -5382,10 +5144,78 @@ func (b *udpBatch) addWriteStats(n int) {
 	}
 }
 
+// packSOCKS5UDPHeader encodes [0,0,0,ATYP,IP,PORT] into dst and returns header length.
+func packSOCKS5UDPHeader(dst []byte, addr *net.UDPAddr) int {
+	clear(dst[:3])
+	if ip4 := addr.IP.To4(); ip4 != nil {
+		dst[3] = 0x01
+		copy(dst[4:8], ip4)
+		binary.BigEndian.PutUint16(dst[8:10], uint16(addr.Port))
+		return 10
+	}
+	dst[3] = 0x04
+	copy(dst[4:20], addr.IP.To16())
+	binary.BigEndian.PutUint16(dst[20:22], uint16(addr.Port))
+	return 22
+}
+
+// resolveServerUDPPacket parses a SOCKS5 UDP packet and enforces ServerBlockLocal.
+func resolveServerUDPPacket(data []byte, cache *udpAddrCache, cfg *Config) ([]byte, *net.UDPAddr) {
+	if len(data) < 7 {
+		return nil, nil
+	}
+	var offset int
+	var host string
+	var rawIP []byte
+	switch data[3] {
+	case 0x01:
+		if len(data) < 10 {
+			return nil, nil
+		}
+		rawIP, offset = data[4:8], 8
+	case 0x03:
+		dlen := int(data[4])
+		offset = 5 + dlen
+		if len(data) < offset+2 {
+			return nil, nil
+		}
+		host = string(data[5:offset])
+	case 0x04:
+		if len(data) < 22 {
+			return nil, nil
+		}
+		rawIP, offset = data[4:20], 20
+	default:
+		return nil, nil
+	}
+	if len(data) < offset+2 {
+		return nil, nil
+	}
+	port := int(binary.BigEndian.Uint16(data[offset : offset+2]))
+	payload := data[offset+2:]
+
+	if rawIP != nil {
+		if cfg.ServerBlockLocal && isLocalIP(net.IP(rawIP)) {
+			logWarn("[SERVER-UDP] Blocked local target (server-block-local)")
+			return nil, nil
+		}
+		return payload, cache.getIP(rawIP, port)
+	}
+	if cfg.ServerBlockLocal && isLocalTarget(host) {
+		logWarn("[SERVER-UDP] Blocked local target (server-block-local): %s:%d", host, port)
+		return nil, nil
+	}
+	raddr := cache.get(host, port, cfg.Resolver)
+	if raddr != nil && cfg.ServerBlockLocal && raddr.IP != nil && isLocalIP(raddr.IP) {
+		logWarn("[SERVER-UDP] Blocked local resolved IP")
+		return nil, nil
+	}
+	return payload, raddr
+}
+
 func handleServerUDP(wsConn net.Conn, br *bufio.Reader, wsTCPConn *net.TCPConn, cfg *Config) {
 	logInfo("[SERVER] UDP Tunnel requested")
-	ok := okCiphered(cfg.Crypto)
-	if err := writeWSFrame(wsConn, ok, 0x2, false); err != nil {
+	if err := writeWSFrame(wsConn, okCiphered(cfg.Crypto), 0x2, false); err != nil {
 		return
 	}
 
@@ -5402,13 +5232,13 @@ func handleServerUDP(wsConn net.Conn, br *bufio.Reader, wsTCPConn *net.TCPConn, 
 	errCh := make(chan error, 2)
 	wsWriter := &lockedWSWriter{w: wsConn}
 
-	// WS -> UDP (Server receives WS frames containing SOCKS5 UDP packets from client)
 	go func() {
 		var err error
 		defer func() { errCh <- err }()
 		bPtr := cfg.BufPool.Get().(*[]byte)
 		defer cfg.BufPool.Put(bPtr)
 		buf := *bPtr
+		reader := wsBulkReader{conn: wsConn, br: br}
 		var lastDeadline time.Time
 		wb := newUDPBatchWriter(udpConn, true)
 		var addrCache udpAddrCache
@@ -5417,78 +5247,18 @@ func handleServerUDP(wsConn net.Conn, br *bufio.Reader, wsTCPConn *net.TCPConn, 
 			if deadlineThrottle(&lastDeadline) {
 				setTCPReadDeadline(wsTCPConn, cfg.ConnTimeout)
 			}
-			if br.Buffered() == 0 {
-				if errF := wb.flushWrites(); errF != nil {
-					logDebug("[SERVER-UDP] batch flush failed: %v", errF)
-				}
+			if len(reader.pending) == 0 && reader.br.Buffered() == 0 {
+				_ = wb.flushWrites()
 			}
-			data, errRead := readWSFrameIntoFused(br, wsWriter, buf[14:], cfg.Crypto)
+			data, errRead := reader.next(wsWriter, buf, cfg.Crypto)
 			if errRead != nil {
 				err = errRead
 				return
 			}
-			if len(data) < 7 {
-				continue
-			}
-			// Parse SOCKS5 UDP header: [RSV(2), FRAG(1), ATYP(1), ADDR..., PORT(2), PAYLOAD...]
-			atyp := data[3]
-			var offset int
-			var host string
-			var rawIP []byte
-			if atyp == 0x01 { // IPv4
-				if len(data) < 10 {
-					continue
+			if payload, raddr := resolveServerUDPPacket(data, &addrCache, cfg); raddr != nil {
+				if errWrite := wb.queueWrite(payload, raddr); errWrite != nil {
+					logDebug("[SERVER-UDP] WriteToUDP failed: %v", errWrite)
 				}
-				rawIP = data[4:8]
-				offset = 8
-			} else if atyp == 0x03 { // Domain
-				dlen := int(data[4])
-				if len(data) < 5+dlen+2 {
-					continue
-				}
-				host = string(data[5 : 5+dlen])
-				offset = 5 + dlen
-			} else if atyp == 0x04 { // IPv6
-				if len(data) < 22 {
-					continue
-				}
-				rawIP = data[4:20]
-				offset = 20
-			} else {
-				continue
-			}
-
-			if len(data) < offset+2 {
-				continue
-			}
-			port := int(binary.BigEndian.Uint16(data[offset : offset+2]))
-			payload := data[offset+2:]
-
-			var raddr *net.UDPAddr
-			if rawIP != nil {
-				if cfg.ServerBlockLocal && isLocalIP(net.IP(rawIP)) {
-					logWarn("[SERVER-UDP] Blocked local target (server-block-local)")
-					continue
-				}
-				raddr = addrCache.getIP(rawIP, port)
-			} else {
-				if cfg.ServerBlockLocal && isLocalTarget(host) {
-					logWarn("[SERVER-UDP] Blocked local target (server-block-local): %s:%d", host, port)
-					continue
-				}
-				raddr = addrCache.get(host, port, cfg.Resolver)
-				if raddr != nil && cfg.ServerBlockLocal && raddr.IP != nil && isLocalIP(raddr.IP) {
-					logWarn("[SERVER-UDP] Blocked local resolved IP")
-					continue
-				}
-			}
-			if raddr == nil {
-				logDebug("[SERVER-UDP] ResolveUDPAddr %s:%d failed", host, port)
-				continue
-			}
-
-			if errWrite := wb.queueWrite(payload, raddr); errWrite != nil {
-				logDebug("[SERVER-UDP] WriteToUDP failed: %v", errWrite)
 			}
 		}
 	}()
@@ -5593,66 +5363,11 @@ func dialUpstreamPooledWSMode(cfg *Config, allowPool bool) (*PooledConn, *net.TC
 			return pooledConn, extractTCPConn(pooledConn.wsConn), nil
 		}
 	}
-
-	wsHost := cfg.UpstreamHost
-	wsPort := cfg.UpstreamPort
-
-	dialHost := wsHost
-	if cfg.Resolver != nil {
-		if resolvedIP, resolveErr := cfg.Resolver.Resolve(wsHost); resolveErr == nil {
-			dialHost = resolvedIP
-		} else {
-			logError("[DNS] Failed to resolve upstream %s: %v", wsHost, resolveErr)
-		}
-	}
-
-	dialAddr := net.JoinHostPort(dialHost, wsPort)
-	sniHostname := sanitizeHeader(wsHost)
-	if cfg.FakeHost != "" {
-		sniHostname = sanitizeHeader(strings.Split(cfg.FakeHost, ":")[0])
-	}
-
-	profileIdx := pickBrowserProfileIndex()
-	dialer := &net.Dialer{Timeout: time.Duration(cfg.ConnTimeout) * time.Second}
-	var wsConn net.Conn
-	var err error
-	if cfg.UpstreamIsWSS {
-		conf := getProfileTLSConfigForHost(profileIdx, sniHostname)
-		wsConn, err = tls.DialWithDialer(dialer, "tcp", dialAddr, conf)
-	} else {
-		wsConn, err = dialer.Dial("tcp", dialAddr)
-	}
-
+	pooled, err := dialUpstreamWS(cfg, connPool)
 	if err != nil {
-		if cfg.FakeHost != "" {
-			wsConn = nil
-			fallbackConn := dialFallback(dialer, wsHost, wsPort, sniHostname, cfg)
-			if fallbackConn != nil {
-				wsConn = fallbackConn
-				err = nil
-			}
-		}
-		if wsConn == nil {
-			return nil, nil, err
-		}
-	}
-
-	optimizeSocket(wsConn, cfg)
-	wsTCPConn := extractTCPConn(wsConn)
-	br := bufio.NewReaderSize(wsConn, MaxHeaderSize)
-
-	if err := performWSHandshakeWithProfile(wsConn, br, cfg, wsHost, sniHostname, browserProfiles[profileIdx]); err != nil {
-		wsConn.Close()
 		return nil, nil, err
 	}
-
-	pooled := &PooledConn{
-		wsConn:   wsConn,
-		br:       br,
-		created:  time.Now(),
-		lastUsed: time.Now(),
-	}
-	return pooled, wsTCPConn, nil
+	return pooled, extractTCPConn(pooled.wsConn), nil
 }
 
 // A pooled socket can expire before the first target frame. Only retry
@@ -5748,6 +5463,7 @@ func handleClientUDP(localConn net.Conn, cfg *Config) {
 		bPtr := cfg.BufPool.Get().(*[]byte)
 		defer cfg.BufPool.Put(bPtr)
 		buf := *bPtr
+		reader := wsBulkReader{conn: wsConn, br: br}
 		var lastDeadline time.Time
 		wb := newUDPBatchWriter(udpListener, false)
 		defer func() { _ = wb.flushWrites() }()
@@ -5755,12 +5471,10 @@ func handleClientUDP(localConn net.Conn, cfg *Config) {
 			if deadlineThrottle(&lastDeadline) {
 				setTCPReadDeadline(wsTCPConn, cfg.ConnTimeout)
 			}
-			if br.Buffered() == 0 {
-				if errF := wb.flushWrites(); errF != nil {
-					logDebug("[CLIENT-UDP] batch flush failed: %v", errF)
-				}
+			if len(reader.pending) == 0 && reader.br.Buffered() == 0 {
+				_ = wb.flushWrites()
 			}
-			data, errRead := readWSFrameIntoFused(br, wsWriter, buf[14:], cfg.Crypto)
+			data, errRead := reader.next(wsWriter, buf, cfg.Crypto)
 			if errRead != nil {
 				err = errRead
 				return
@@ -5823,17 +5537,7 @@ func udpToWebSocket(udp *net.UDPConn, ws net.Conn, writer io.Writer, clientAddr 
 				}
 				updateClientUDPAddr(clientAddr, addr)
 			} else {
-				clear(payload[:3])
-				if ip := addr.IP.To4(); ip != nil {
-					payload[3] = 0x01
-					copy(payload[4:8], ip)
-					off = 10
-				} else {
-					payload[3] = 0x04
-					copy(payload[4:20], addr.IP.To16())
-					off = 22
-				}
-				binary.BigEndian.PutUint16(payload[off-2:off], uint16(addr.Port))
+				off = packSOCKS5UDPHeader(payload, addr)
 			}
 			wireLen := off + len(pkt)
 			if wireLen > len(payload) {
@@ -6203,35 +5907,25 @@ func generateSelfSignedCert(key string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
-	privBytes, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privBytes})
-	return tls.X509KeyPair(certPEM, keyPEM)
+	return tls.Certificate{Certificate: [][]byte{derBytes}, PrivateKey: priv}, nil
 }
 
 func defaultQUICConfig() *quic.Config {
+	initStream, maxStream := uint64(8<<20), uint64(32<<20)
+	initConn, maxConn := uint64(16<<20), uint64(64<<20)
+	if adaptiveTierName == "Low-RAM" {
+		initStream, maxStream = 4<<20, 16<<20
+		initConn, maxConn = 8<<20, 32<<20
+	}
 	return &quic.Config{
-		// Trimmed (v1.8.7): idle 60s -> 30s so dead mobile conns are
-		// reclaimed faster; explicit per-conn stream caps bound a
-		// malicious peer's stream table; DATAGRAM support disabled —
-		// no Send/ReceiveDatagram call exists anywhere, so negotiating
-		// it only costs handshake bytes. KeepAlive stays 15s: longer
-		// risks NAT-binding loss on strict networks.
-		MaxIdleTimeout:  30 * time.Second,
-		KeepAlivePeriod: 15 * time.Second,
-		// v1.8.13 Phase 3: stream cap 512->4096 (client pool opens one
-		// stream per local conn; 512 stalled bursts above 512 concurrent
-		// conns) and receive windows x2 for high-BDP paths. All four
-		// windows must stay <= their Max or quic-go rejects the config.
+		MaxIdleTimeout:                 30 * time.Second,
+		KeepAlivePeriod:                15 * time.Second,
 		MaxIncomingStreams:             4096,
 		MaxIncomingUniStreams:          128,
-		InitialStreamReceiveWindow:     4 * 1024 * 1024,
-		MaxStreamReceiveWindow:         16 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 8 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
+		InitialStreamReceiveWindow:     initStream,
+		MaxStreamReceiveWindow:         maxStream,
+		InitialConnectionReceiveWindow: initConn,
+		MaxConnectionReceiveWindow:     maxConn,
 		EnableDatagrams:                false,
 	}
 }
@@ -6261,8 +5955,6 @@ func startQUICServer(listenAddr string, cfg *Config, shutdown <-chan struct{}) {
 		return
 	}
 	defer udpConn.Close()
-	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
-	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 
 	listener, err := quic.Listen(udpConn, tlsConf, defaultQUICConfig())
 	if err != nil {
@@ -6411,8 +6103,9 @@ func handleQUICStream(stream quic.Stream, cfg *Config) {
 	relayQUICTCP(targetConn, stream, br, cfg, false)
 }
 
-// Each pump owns its buffer. Join both before returning the handshake
-// reader to the pool, including when the other pump fails mid-transfer.
+// Each pump owns one pooled buffer. Keep stream read deadline zero during
+// full-duplex transfer to avoid quic-go per-Read timer churn, arming it on
+// half-close while TCP deadlines bound idle flows.
 func relayQUICTCP(tcp net.Conn, stream quic.Stream, br *bufio.Reader, cfg *Config, client bool) {
 	type writeEnd interface {
 		io.Writer
@@ -6423,6 +6116,19 @@ func relayQUICTCP(tcp net.Conn, stream quic.Stream, br *bufio.Reader, cfg *Confi
 		err    error
 	}
 	timeout := time.Duration(cfg.ConnTimeout) * time.Second
+	var halfClosed atomic.Bool
+	var tcpReadMu sync.Mutex
+	var lastTCPRead time.Time
+	touchTCP := func() {
+		if timeout <= 0 {
+			return
+		}
+		tcpReadMu.Lock()
+		if deadlineThrottle(&lastTCPRead) {
+			_ = tcp.SetReadDeadline(lastTCPRead.Add(timeout))
+		}
+		tcpReadMu.Unlock()
+	}
 	done := make(chan result, 2)
 	pump := func(src io.Reader, dst writeEnd, toQUIC bool) {
 		var err error
@@ -6432,9 +6138,12 @@ func relayQUICTCP(tcp net.Conn, stream quic.Stream, br *bufio.Reader, cfg *Confi
 		buf := *bPtr
 		counter := relayCounter{up: client == toQUIC}
 		defer counter.flush()
-		var lastRead, lastWrite time.Time
+		var lastStreamRead, lastWrite time.Time
 		for {
-			refreshRelayDeadlines(tcp, stream, timeout, &lastRead)
+			touchTCP()
+			if !toQUIC && halfClosed.Load() {
+				refreshReadDeadline(stream, timeout, &lastStreamRead)
+			}
 			n, readErr := src.Read(buf)
 			if n > 0 {
 				refreshWriteDeadline(dst, timeout, &lastWrite)
@@ -6458,7 +6167,6 @@ func relayQUICTCP(tcp net.Conn, stream quic.Stream, br *bufio.Reader, cfg *Confi
 	go pump(br, tcp, false)
 	first := <-done
 	if first.err == nil {
-		// Forward FIN while the other direction drains or continues sending.
 		if first.toQUIC {
 			first.err = stream.Close()
 		} else if tc, ok := tcp.(*net.TCPConn); ok {
@@ -6472,6 +6180,7 @@ func relayQUICTCP(tcp net.Conn, stream quic.Stream, br *bufio.Reader, cfg *Confi
 	} else if timeout > 0 {
 		deadline := time.Now().Add(timeout)
 		if first.toQUIC {
+			halfClosed.Store(true)
 			_ = stream.SetReadDeadline(deadline)
 		} else {
 			_ = tcp.SetReadDeadline(deadline)
@@ -6522,77 +6231,21 @@ func handleQUICServerUDP(stream quic.Stream, br *bufio.Reader, cfg *Config) {
 				errCh <- err
 				return
 			}
-
-			data := buf[:pLen]
-			if len(data) < 10 {
-				continue
-			}
-			atyp := data[3]
-			var host string
-			var rawIP []byte
-			var offset int
-			if atyp == 0x01 {
-				rawIP = data[4:8]
-				offset = 8
-			} else if atyp == 0x03 {
-				nameLen := int(data[4])
-				offset = 5 + nameLen
-				if len(data) < offset+2 {
-					continue
+			if payload, raddr := resolveServerUDPPacket(buf[:pLen], &addrCache, cfg); raddr != nil {
+				if errWrite := wb.queueWrite(payload, raddr); errWrite != nil {
+					logDebug("[QUIC-UDP] WriteToUDP failed: %v", errWrite)
 				}
-				host = string(data[5:offset])
-			} else if atyp == 0x04 {
-				if len(data) < 22 {
-					continue
-				}
-				rawIP = data[4:20]
-				offset = 20
-			} else {
-				continue
-			}
-			if len(data) < offset+2 {
-				continue
-			}
-			port := int(binary.BigEndian.Uint16(data[offset : offset+2]))
-			payload := data[offset+2:]
-
-			var raddr *net.UDPAddr
-			if rawIP != nil {
-				if cfg.ServerBlockLocal && isLocalIP(net.IP(rawIP)) {
-					logWarn("[SERVER-UDP] Blocked local target (server-block-local)")
-					continue
-				}
-				raddr = addrCache.getIP(rawIP, port)
-			} else {
-				if cfg.ServerBlockLocal && isLocalTarget(host) {
-					logWarn("[SERVER-UDP] Blocked local target (server-block-local): %s:%d", host, port)
-					continue
-				}
-				raddr = addrCache.get(host, port, cfg.Resolver)
-				if raddr != nil && cfg.ServerBlockLocal && raddr.IP != nil && isLocalIP(raddr.IP) {
-					logWarn("[QUIC-UDP] Blocked local resolved IP")
-					continue
-				}
-			}
-			if raddr == nil {
-				continue
-			}
-			if errWrite := wb.queueWrite(payload, raddr); errWrite != nil {
-				logDebug("[QUIC-UDP] WriteToUDP failed: %v", errWrite)
 			}
 		}
 	}()
 
 	// UDP -> Stream
 	go func() {
-		// Single buffer [2B len | SOCKS5-UDP hdr | payload] — one stream
-		// Write per datagram instead of the old len-prefix + payload pair.
 		bPtr := cfg.BufPool.Get().(*[]byte)
 		defer cfg.BufPool.Put(bPtr)
 		out := *bPtr
 		batch := newUDPBatch(udpConn)
-		var lastWriteSet time.Time
-		var lastReadSet time.Time
+		var lastWriteSet, lastReadSet time.Time
 		writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
 		counter := relayCounter{up: false}
 		defer counter.flush()
@@ -6607,24 +6260,9 @@ func handleQUICServerUDP(stream quic.Stream, br *bufio.Reader, cfg *Config) {
 				n := batch.msgs[i].N
 				raddr := batch.msgs[i].Addr.(*net.UDPAddr)
 				hdr := out[2:]
-				hdr[0] = 0
-				hdr[1] = 0
-				hdr[2] = 0
-				var hdrLen int
-				ip4 := raddr.IP.To4()
-				if ip4 != nil {
-					hdr[3] = 0x01
-					copy(hdr[4:8], ip4)
-					binary.BigEndian.PutUint16(hdr[8:10], uint16(raddr.Port))
-					hdrLen = 10
-				} else {
-					hdr[3] = 0x04
-					copy(hdr[4:20], raddr.IP.To16())
-					binary.BigEndian.PutUint16(hdr[20:22], uint16(raddr.Port))
-					hdrLen = 22
-				}
+				hdrLen := packSOCKS5UDPHeader(hdr, raddr)
 				if n > len(hdr)-hdrLen || n+hdrLen > 65535 {
-					continue // oversized datagram; cannot fit the frame
+					continue
 				}
 				copy(hdr[hdrLen:], batch.msgs[i].Buffers[0][:n])
 				totalLen := hdrLen + n
@@ -6650,28 +6288,22 @@ func handleQUICServerUDP(stream quic.Stream, br *bufio.Reader, cfg *Config) {
 
 type QUICClientPool struct {
 	cfg      *Config
-	conns    []quic.Connection // live connections, len <= maxConns
-	next     uint32            // round-robin index over conns
+	conns    []quic.Connection
+	next     uint32
 	mu       sync.Mutex
 	dialAddr string
 	tlsConf  *tls.Config
-	dialing  chan struct{} // single-flight barrier while a dial is in progress
+	dialing  chan struct{}
 	closed   bool
 	maxConns int
 }
 
 func NewQUICClientPool(cfg *Config) (*QUICClientPool, error) {
-	u, err := url.Parse(cfg.Upstream)
-	if err != nil {
-		return nil, err
-	}
-	host := u.Hostname()
-	port := u.Port()
+	host, port := cfg.UpstreamHost, cfg.UpstreamPort
 	if port == "" {
 		port = "443"
 	}
 	dialAddr := net.JoinHostPort(host, port)
-
 	sni := host
 	if cfg.FakeHost != "" {
 		sni = strings.Split(cfg.FakeHost, ":")[0]
@@ -6683,9 +6315,6 @@ func NewQUICClientPool(cfg *Config) (*QUICClientPool, error) {
 		InsecureSkipVerify: !cfg.VerifySSL,
 	}
 
-	// -verify-quic: pin the server certificate to the key-derived Ed25519
-	// public key instead of trusting any self-signed cert (the server must
-	// run this version or newer and be started with the same -k).
 	if cfg.VerifyQUIC && cfg.Key != "" {
 		expected := pinnedQUICPublicKey(cfg.Key)
 		tlsConf.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
@@ -6704,19 +6333,11 @@ func NewQUICClientPool(cfg *Config) (*QUICClientPool, error) {
 		}
 	}
 
-	maxConns := cfg.QUICConns
-	if maxConns < 1 {
-		maxConns = 1
-	}
-	if maxConns > 16 {
-		maxConns = 16
-	}
-
 	qp := &QUICClientPool{
 		cfg:      cfg,
 		dialAddr: dialAddr,
 		tlsConf:  tlsConf,
-		maxConns: maxConns,
+		maxConns: min(max(cfg.QUICConns, 1), 16),
 	}
 	if cfg.Upstream != "" {
 		go qp.maybeTopUp()
@@ -6833,42 +6454,42 @@ func (p *QUICClientPool) finishDial(dialingCh chan struct{}, conn quic.Connectio
 	if p.closed {
 		err = errors.New("quic client pool closed")
 	}
+	needMore := false
 	if err == nil {
 		p.conns = append(p.conns, conn)
+		needMore = len(p.conns) < p.maxConns
 	}
 	p.dialing = nil
 	close(dialingCh)
 	p.mu.Unlock()
 	if err != nil && conn != nil {
 		_ = conn.CloseWithError(0, "dial canceled")
+	} else if needMore {
+		p.maybeTopUp()
 	}
 	return err
 }
 
-// dialConn performs DNS resolution, UDP socket bind (4MB kernel buffers)
-// and the QUIC handshake, completely outside p.mu.
 func (p *QUICClientPool) dialConn(ctx context.Context) (quic.Connection, error) {
-	// 1. DNS Resolve outside lock
 	actualAddr := resolveTargetAddr(p.cfg.Resolver, p.dialAddr)
-
-	// 2. Bind UDP with 4MB buffers and Dial outside lock
 	udpAddr, rErr := net.ResolveUDPAddr("udp", actualAddr)
 	if rErr != nil {
 		return nil, rErr
 	}
-	udpConn, lErr := net.ListenUDP("udp", nil)
+	netProto := "udp"
+	if udpAddr.IP.To4() != nil {
+		netProto = "udp4"
+	}
+	udpConn, lErr := net.ListenUDP(netProto, nil)
 	if lErr != nil {
 		return nil, lErr
 	}
-	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
-	_ = udpConn.SetWriteBuffer(4 * 1024 * 1024)
 
 	newConn, dialErr := quic.Dial(ctx, udpConn, udpAddr, p.tlsConf, defaultQUICConfig())
 	if dialErr != nil {
 		udpConn.Close()
 		return nil, dialErr
 	}
-	// quic.Dial borrows the supplied socket for the life of this connection.
 	context.AfterFunc(newConn.Context(), func() { _ = udpConn.Close() })
 	return newConn, nil
 }
@@ -6884,92 +6505,74 @@ func (p *QUICClientPool) Close() {
 	}
 }
 
-// relayQUICClient relays a client TCP connection through QUIC tunnel.
-func relayQUICClient(localConn net.Conn, response, initialPayload []byte, targetAddr string, cfg *Config) bool {
+func openQUICStream(cfg *Config, target string, initial []byte) (quic.Stream, *bufio.Reader, error) {
 	if cfg.QUICPool == nil {
-		return false
+		return nil, nil, errors.New("no quic pool")
 	}
-
 	stream, err := cfg.QUICPool.GetStream()
 	if err != nil {
-		logError("[CLIENT-QUIC] GetStream failed: %v", err)
+		return nil, nil, err
+	}
+	header := target + "\n"
+	if cfg.Key != "" {
+		header = cfg.Key + " " + header
+	}
+	if len(initial) > 0 {
+		combined := make([]byte, len(header)+len(initial))
+		copy(combined, header)
+		copy(combined[len(header):], initial)
+		_, err = stream.Write(combined)
+		if err == nil {
+			stats.AddBytes(int64(len(initial)), 0)
+		}
+	} else {
+		_, err = stream.Write([]byte(header))
+	}
+	if err != nil {
+		closeQUICStream(stream)
+		return nil, nil, err
+	}
+	br := getBufioReader(stream)
+	if cfg.ConnTimeout > 0 {
+		_ = stream.SetReadDeadline(time.Now().Add(time.Duration(cfg.ConnTimeout) * time.Second))
+	}
+	resp, err := readBoundedLine(br, 512)
+	_ = stream.SetReadDeadline(time.Time{})
+	if err != nil || !strings.HasPrefix(resp, "OK") {
+		putBufioReader(br)
+		closeQUICStream(stream)
+		return nil, nil, fmt.Errorf("upstream rejected %s: %v (%s)", target, err, resp)
+	}
+	return stream, br, nil
+}
+
+func relayQUICClient(localConn net.Conn, response, initialPayload []byte, targetAddr string, cfg *Config) bool {
+	stream, br, err := openQUICStream(cfg, targetAddr, initialPayload)
+	if err != nil {
+		logError("[CLIENT-QUIC] %v", err)
 		return false
 	}
 	defer closeQUICStream(stream)
-
-	header := targetAddr
-	if cfg.Key != "" {
-		header = cfg.Key + " " + targetAddr
-	}
-	header += "\n"
-
-	if len(initialPayload) > 0 {
-		combined := make([]byte, len(header)+len(initialPayload))
-		copy(combined, header)
-		copy(combined[len(header):], initialPayload)
-		if _, err := stream.Write(combined); err != nil {
-			return false
-		}
-		stats.AddBytes(int64(len(initialPayload)), 0)
-	} else {
-		if _, err := stream.Write([]byte(header)); err != nil {
-			return false
-		}
-	}
-
-	br := getBufioReader(stream)
 	defer putBufioReader(br)
-	writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-	if cfg.ConnTimeout > 0 {
-		_ = stream.SetReadDeadline(time.Now().Add(writeTimeout))
-	}
-	resp, err := readBoundedLine(br, 512)
-	if err != nil || !strings.HasPrefix(resp, "OK") {
-		logError("[CLIENT-QUIC] Upstream rejected target: %v, resp: %s", err, resp)
-		return false
-	}
-	_ = stream.SetReadDeadline(time.Time{})
 
 	if response != nil {
 		if _, err := localConn.Write(response); err != nil {
 			return true
 		}
 	}
-
 	relayQUICTCP(localConn, stream, br, cfg, true)
 	return true
 }
 
 func handleClientUDPQUIC(localConn net.Conn, boundAddr *net.UDPAddr, udpListener *net.UDPConn, cfg *Config) {
-	stream, err := cfg.QUICPool.GetStream()
+	stream, br, err := openQUICStream(cfg, "UDP", nil)
 	if err != nil {
-		logError("[CLIENT-QUIC-UDP] GetStream failed: %v", err)
+		logError("[CLIENT-QUIC-UDP] %v", err)
 		return
 	}
 	defer closeQUICStream(stream)
-
-	header := "UDP"
-	if cfg.Key != "" {
-		header = cfg.Key + " UDP"
-	}
-	header += "\n"
-
-	if _, err := stream.Write([]byte(header)); err != nil {
-		return
-	}
-
-	br := getBufioReader(stream)
 	defer putBufioReader(br)
 	writeTimeout := time.Duration(cfg.ConnTimeout) * time.Second
-	if cfg.ConnTimeout > 0 {
-		_ = stream.SetReadDeadline(time.Now().Add(writeTimeout))
-	}
-	resp, err := readBoundedLine(br, 512)
-	if err != nil || !strings.HasPrefix(resp, "OK") {
-		logError("[CLIENT-QUIC-UDP] Auth rejected by server: %s", resp)
-		return
-	}
-	_ = stream.SetReadDeadline(time.Time{})
 
 	logInfo("[CLIENT-QUIC-UDP] Tunnel established on port %d", boundAddr.Port)
 
